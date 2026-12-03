@@ -3157,6 +3157,31 @@ class Database:
                 row = await cursor.fetchone()
                 return row[0] if row else 0
 
+    async def get_user_counts_by_bot(self, bot_usernames: List[str]) -> Dict[str, int]:
+        """Fetch counts for several bot usernames and untracked users in one query."""
+        normalized = sorted({str(name).strip().lower() for name in bot_usernames if str(name).strip()})
+        counts = {name: 0 for name in normalized}
+        counts["_untracked_"] = 0
+        async with self.get_connection() as db:
+            placeholders = ",".join("?" for _ in normalized)
+            username_filter = f"LOWER(bot_username) IN ({placeholders})" if normalized else "0"
+            query = f"""
+                SELECT
+                    CASE
+                        WHEN bot_username IS NULL OR TRIM(bot_username) = '' THEN '_untracked_'
+                        ELSE LOWER(bot_username)
+                    END AS bot_key,
+                    COUNT(*)
+                FROM bot_users
+                WHERE (bot_username IS NULL OR TRIM(bot_username) = '')
+                   OR ({username_filter})
+                GROUP BY bot_key
+            """
+            async with db.execute(query, tuple(normalized)) as cursor:
+                for bot_key, count in await cursor.fetchall():
+                    counts[bot_key] = int(count or 0)
+        return counts
+
     async def count_pending_notifications(self) -> int:
         """Count remaining unsent notifications in the notification queue."""
         async with self.get_connection() as db:

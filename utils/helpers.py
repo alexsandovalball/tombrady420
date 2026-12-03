@@ -928,7 +928,12 @@ async def get_bot_specific_file_id(
             await _delete_forwarded_message(forwarded)
 
 
-def register_bot_handlers(application: "Application", bot_index: int = 0):
+def register_bot_handlers(
+    application: "Application",
+    bot_index: int = 0,
+    *,
+    monitor_channel: Optional[bool] = None,
+):
     """Register all bot command and message handlers on the given Application instance.
 
     This shared function eliminates duplicate handler registration between
@@ -936,8 +941,9 @@ def register_bot_handlers(application: "Application", bot_index: int = 0):
 
     Args:
         application: The telegram.ext.Application instance to register handlers on.
-        bot_index: Index of the bot (0 for primary, 1+ for additional bots).
-                   Only the primary bot (index 0) monitors the channel.
+        bot_index: Stable configured slot index for this bot.
+        monitor_channel: Explicitly elect one webhook bot to ingest channel posts.
+                         Defaults to slot 0 for polling and legacy callers.
     """
     from telegram.ext import (
         CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -991,8 +997,10 @@ def register_bot_handlers(application: "Application", bot_index: int = 0):
     # my_chat_member: fires when the bot's own membership in any chat changes
     application.add_handler(ChatMemberHandler(my_chat_member_handler, ChatMemberHandler.MY_CHAT_MEMBER))
 
-    # Channel post handler (primary bot only)
-    if bot_index == 0:
+    # Exactly one elected bot ingests channel posts to avoid duplicate products.
+    if monitor_channel is None:
+        monitor_channel = bot_index == 0
+    if monitor_channel:
         channel_id = get_channel_id()
         channel_username = get_channel_username()
 
@@ -1014,8 +1022,8 @@ def register_bot_handlers(application: "Application", bot_index: int = 0):
             logger.info(f"Channel monitoring enabled for: {channel_id or channel_username}")
     else:
         logger.info(
-            f"Channel monitoring DISABLED for secondary bot {bot_index} "
-            "(only primary bot monitors channel)"
+            "Channel monitoring DISABLED for bot slot %s (another healthy slot is elected)",
+            bot_index,
         )
 
     application.add_handler(CallbackQueryHandler(callback_query_handler))

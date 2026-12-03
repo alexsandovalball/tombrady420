@@ -24,7 +24,9 @@ class ConfigClass:
         """Initialize and load configuration from environment variables."""
         self._loaded = False
         self.BOT_TOKEN: Optional[str] = None
-        self.BOT_TOKENS: List[str] = []  # Support for multiple bot tokens
+        # Runtime list derived only from BOT_TOKEN and contiguous BOT_TOKEN_N vars.
+        self.BOT_TOKENS: List[str] = []
+        self.BOT_TOKEN_CONFIG_ERRORS: List[str] = []
         self.ADMIN_IDS: List[int] = []
         self.CHANNEL_ID: Optional[int] = None
         self.CHANNEL_USERNAME: Optional[str] = None
@@ -94,65 +96,64 @@ class ConfigClass:
         # Load BOT_TOKEN (primary bot)
         try:
             self.BOT_TOKEN = config('BOT_TOKEN')
+            self.BOT_TOKEN = self.BOT_TOKEN.strip() if self.BOT_TOKEN else None
         except UndefinedValueError:
             self.BOT_TOKEN = None
 
-        # Build BOT_TOKENS from individual env vars first. This is the canonical
-        # deployment format because each runtime slot has an unambiguous variable.
-        # BOT_TOKENS remains only as a backward-compatible fallback for older
-        # deployments that have not migrated their Render environment yet.
-        #   index 0 = BOT_TOKEN (primary bot)
-        #   index 1 = BOT_TOKEN_1, index 2 = BOT_TOKEN_2, … (additional bots)
-        # Gaps in numbering are skipped but do NOT stop scanning; later indices
-        # are still collected so the resulting list stays as compact as possible.
-        # The startup log (see validate()) prints each index → token-id so operators
-        # can confirm the mapping matches what was registered with Telegram.
-        bot_tokens = list(self.BOT_TOKENS)
-        if self.BOT_TOKEN and self.BOT_TOKEN not in bot_tokens:
-            bot_tokens.insert(0, self.BOT_TOKEN)
-
-        # Support BOT_TOKEN_ (trailing underscore, no number) as an additional token
-        try:
-            token = config('BOT_TOKEN_')
-            if token and token not in bot_tokens:
-                bot_tokens.append(token)
-        except UndefinedValueError:
-            pass
-
-        # Scan BOT_TOKEN_1 … BOT_TOKEN_10; continue past gaps (don't break early)
+        # Slot order is explicit: BOT_TOKEN is slot 0, BOT_TOKEN_1 slot 1, etc.
+        # Never compact gaps or silently deduplicate tokens; either can route a
+        # webhook to the wrong bot identity.
+        token_slots = [self.BOT_TOKEN]
+        first_gap = None
         for i in range(1, 11):
             try:
                 token = config(f'BOT_TOKEN_{i}')
-                if token and token not in bot_tokens:
-                    bot_tokens.append(token)
+                token = token.strip() if token else None
             except UndefinedValueError:
-                continue
-
-        self.BOT_TOKENS = bot_tokens
-
-        if self.BOT_TOKENS:
-            try:
-                config('BOT_TOKENS')
-                logger.warning(
-                    "BOT_TOKENS is also configured but individual BOT_TOKEN variables "
-                    "are taking precedence; remove BOT_TOKENS from the deployment environment."
+                token = None
+            if not token and first_gap is None:
+                first_gap = i
+            elif token and first_gap is not None:
+                self.BOT_TOKEN_CONFIG_ERRORS.append(
+                    f"BOT_TOKEN_{i} is set after missing BOT_TOKEN_{first_gap}; "
+                    "numbered bot token variables must be contiguous."
                 )
-            except UndefinedValueError:
-                pass
-        else:
-            # Compatibility fallback for deployments that still provide only the
-            # legacy comma-separated variable.
+            if token:
+                token_slots.append(token)
+        try:
+            extra_token = config('BOT_TOKEN_11')
+        except UndefinedValueError:
+            extra_token = None
+        if extra_token:
+            self.BOT_TOKEN_CONFIG_ERRORS.append(
+                "Only BOT_TOKEN plus BOT_TOKEN_1 through BOT_TOKEN_10 are supported."
+            )
+
+        # Preserve positional slots only through the first gap. Validation below
+        # prevents startup when a later slot exists beyond that gap.
+        if first_gap is not None:
+            token_slots = token_slots[:first_gap]
+        self.BOT_TOKENS = [token for token in token_slots if token]
+        if len(set(self.BOT_TOKENS)) != len(self.BOT_TOKENS):
+            self.BOT_TOKEN_CONFIG_ERRORS.append("Each bot slot must have a unique Telegram token.")
+
+        # BOT_TOKENS (comma-separated) and BOT_TOKEN_ (unnumbered) are no longer
+        # accepted as environment variables. Detect them to prevent a confusing
+        # deployment where old and new slot formats disagree.
+        for obsolete in ('BOT_TOKENS', 'BOT_TOKEN_'):
             try:
-                bot_tokens_raw = config('BOT_TOKENS')
-                self.BOT_TOKENS = [t.strip() for t in bot_tokens_raw.split(',') if t.strip()]
-                self.BOT_TOKEN = self.BOT_TOKENS[0] if self.BOT_TOKENS else None
-                if not self.BOT_TOKENS:
-                    logger.warning(
-                        "BOT_TOKENS is set but contains no valid tokens "
-                        "(check for extra commas or whitespace)."
-                    )
+                obsolete_value = config(obsolete)
             except UndefinedValueError:
-                pass
+                obsolete_value = None
+            if obsolete_value:
+                self.BOT_TOKEN_CONFIG_ERRORS.append(
+                    f"{obsolete} is no longer supported; use BOT_TOKEN, BOT_TOKEN_1, "
+                    "BOT_TOKEN_2, ... without gaps."
+                )
+        if not self.BOT_TOKEN and any(self.BOT_TOKENS):
+            self.BOT_TOKEN_CONFIG_ERRORS.append(
+                "BOT_TOKEN_1 and later cannot be used without BOT_TOKEN as slot 0."
+            )
 
         self._load_remaining_config()
 
@@ -396,6 +397,7 @@ class ConfigClass:
         errors = []
         
         # Validate BOT_TOKEN(s)
+        errors.extend(self.BOT_TOKEN_CONFIG_ERRORS)
         if not self.BOT_TOKEN and not self.BOT_TOKENS:
             errors.append("BOT_TOKEN is required. Get it from @BotFather on Telegram.")
         

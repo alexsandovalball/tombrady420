@@ -29,6 +29,9 @@ python main.py
 
 ```text
 BOT_TOKEN=primary-token
+# Optional additional bots:
+# BOT_TOKEN_1=second-bot-token
+# BOT_TOKEN_2=third-bot-token
 ADMIN_IDS=8589411468
 USE_WEBHOOK=true
 WEBHOOK_URL=https://your-render-service.onrender.com
@@ -43,9 +46,12 @@ The service trusts `X-Forwarded-For` and `X-Real-IP` by default because Render
 terminates the public proxy connection. Set `TRUST_PROXY_HEADERS=false` when
 running directly on the internet without a trusted reverse proxy.
 
-`BOT_TOKENS` is exclusive when set. Do not also rely on stale `BOT_TOKEN_N`
-values. If `BOT_TOKENS` is absent, individual `BOT_TOKEN`, `BOT_TOKEN_`, and
-`BOT_TOKEN_1..10` values are loaded.
+Use `BOT_TOKEN` for slot 0, then `BOT_TOKEN_1` through `BOT_TOKEN_10` for
+additional bot slots. Numbered slots must be contiguous and each token must be
+unique; startup reports a configuration error rather than silently shifting
+bot identities. The comma-separated `BOT_TOKENS` and unnumbered `BOT_TOKEN_`
+environment variables are no longer supported. Remove them from Render and
+copy each token into its matching numbered variable before deploying.
 
 ## Reuse Checklist
 

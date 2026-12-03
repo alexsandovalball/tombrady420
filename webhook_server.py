@@ -175,6 +175,8 @@ _bot_applications = []
 _webhook_secret_tokens: List[Optional[str]] = []
 _bot_slots: Dict[int, BotSlot] = {}
 _bot_startup_issues: Dict[int, List[Dict[str, object]]] = {}
+_channel_monitor_bot_index: Optional[int] = 0
+_core_runtime_initialized = False
 _catalog_db = Database()
 _WEBHOOK_UPDATE_CONCURRENCY = _bounded_int_env("WEBHOOK_UPDATE_CONCURRENCY", 3, 1, 16)
 _webhook_processing_semaphores: Dict[str, asyncio.Semaphore] = {}
@@ -1669,6 +1671,11 @@ def _slot_id_for_bot_index(bot_index: int) -> int:
     return bot_index
 
 
+def _next_channel_monitor_slot(current_slot: Optional[int], failed_slot: int) -> Optional[int]:
+    """Advance channel ingestion only when its currently elected bot fails."""
+    return failed_slot + 1 if current_slot == failed_slot else current_slot
+
+
 def _get_webhook_processing_semaphore(bot_id: str) -> asyncio.Semaphore:
     semaphore = _webhook_processing_semaphores.get(bot_id)
     if semaphore is None:
@@ -1704,7 +1711,7 @@ def _validate_bot_slot_registry(bot_count: int) -> None:
             logger.error("[bot_identity] missing_identity_material bot=%s slot=%s", bot_index, slot.slot_id)
 
     if bot_count > 0 and 0 not in seen_slot_ids:
-        logger.error("[bot_identity] missing_slot_0")
+        logger.warning("[bot_identity] primary_slot_unavailable; healthy secondary slots remain active")
 
 
 def get_bot_usernames() -> List[str]:
@@ -2478,8 +2485,12 @@ async def setup_application(bot_token: str, bot_index: int = 0):
     
     bot_app = Application.builder().token(bot_token).request(request).build()
     
-    # Register handlers
-    register_bot_handlers(bot_app, bot_index)
+    # Keep channel ingestion working if the configured primary token is revoked.
+    register_bot_handlers(
+        bot_app,
+        bot_index,
+        monitor_channel=(bot_index == _channel_monitor_bot_index),
+    )
     
     # Initialize the application
     # IMPORTANT: Must be called before any bot API methods (like set_my_commands)
@@ -2631,9 +2642,12 @@ async def setup_application(bot_token: str, bot_index: int = 0):
     # Initialize database and set bot commands BEFORE the webhook is registered.
     # Once set_webhook() is called, PTB marks the bot as frozen and subsequent
     # API calls (like set_my_commands) will raise Frozen_method_invalid.
-    if bot_index == 0:
-        # post_init() handles DB init and cleanup tasks; command setup is guarded below.
+    global _core_runtime_initialized
+    if not _core_runtime_initialized:
+        # Shared database/translation setup belongs to the first healthy bot,
+        # which may be a secondary slot when the primary token is unavailable.
         await post_init(bot_app, skip_commands=True)
+        _core_runtime_initialized = True
         def record_command_issue(issue: Dict[str, object]) -> None:
             _record_bot_startup_issue(
                 bot_index,
@@ -2652,7 +2666,8 @@ async def setup_application(bot_token: str, bot_index: int = 0):
             logger.warning("Partial startup for bot index=%d: command setup skipped: %s", bot_index, e)
             _record_bot_startup_issue(bot_index, "command_setup", e)
     else:
-        # Secondary bots only need command setup (DB already initialised by bot 0)
+        # Remaining bots only need their own command setup; shared runtime setup
+        # has already been performed by the first bot that initialized.
         def record_command_issue(issue: Dict[str, object]) -> None:
             _record_bot_startup_issue(
                 bot_index,
@@ -4641,8 +4656,10 @@ async def _seo_translation_warmup_once() -> int:
                 products[0].get("id") or products[0].get("product_id"),
                 language,
             )
-        else:
-            translation_ready = True
+            # Leave both cursors untouched so this product/language is retried
+            # after provider recovery instead of being skipped for a full pass.
+            return 0
+        translation_ready = True
 
     next_language_index = (language_index + 1) % len(target_languages)
     next_offset = offset + len(products) if next_language_index == 0 else offset
@@ -4661,7 +4678,17 @@ async def _seo_translation_warmup_loop():
     await asyncio.sleep(_SEO_TRANSLATION_WARMUP_STARTUP_SECONDS)
     last_cache_cleanup = 0.0
     while True:
+        sleep_for = _SEO_TRANSLATION_WARMUP_INTERVAL_SECONDS
         try:
+            cooldown_remaining = translation_service.provider_cooldown_remaining()
+            if cooldown_remaining > 0:
+                sleep_for = max(sleep_for, cooldown_remaining)
+                logger.info(
+                    "[seo_translation] skipped reason=provider_cooldown retry_in_seconds=%d",
+                    round(cooldown_remaining),
+                )
+                await asyncio.sleep(sleep_for)
+                continue
             maintenance_lock = _get_seo_maintenance_lock()
             pressure = _memory_pressure_level()
             if pressure != "normal":
@@ -4672,13 +4699,20 @@ async def _seo_translation_warmup_loop():
                 async with maintenance_lock:
                     warmed = await _seo_translation_warmup_once()
                 logger.info("[seo_translation] warmed_products=%d", warmed)
+                if not warmed:
+                    retry_after = max(
+                        translation_service.provider_cooldown_remaining(),
+                        translation_service.failure_backoff_remaining(),
+                    )
+                    if retry_after > sleep_for:
+                        sleep_for = retry_after
                 now = _time.monotonic()
                 if now - last_cache_cleanup >= _SEO_TRANSLATION_CACHE_CLEANUP_INTERVAL_SECONDS:
                     await _catalog_db.cleanup_old_translations(days_old=90)
                     last_cache_cleanup = now
         except Exception as exc:
             logger.warning("[seo_translation] warmup_error error=%s", exc)
-        await asyncio.sleep(_SEO_TRANSLATION_WARMUP_INTERVAL_SECONDS)
+        await asyncio.sleep(sleep_for)
 
 
 async def _visitor_analytics_prune_loop():
@@ -4717,6 +4751,8 @@ def _log_background_task_exit(task: asyncio.Task) -> None:
             redact_sensitive_text(error)[:300],
             exc_info=(type(error), error, error.__traceback__),
         )
+    elif task.get_name() == "startup_diagnostics":
+        logger.debug("[background_task] one_shot_completed name=%s", task.get_name())
     else:
         logger.warning("[background_task] stopped_early name=%s", task.get_name())
 
@@ -4728,10 +4764,13 @@ async def lifespan(app: FastAPI):
     global _bot_applications_by_registry_id, _runtime_index_to_registry_id
     global _visitor_event_queue, _bg_tasks
     global _startup_ready, _startup_phase
+    global _channel_monitor_bot_index, _core_runtime_initialized
 
     # Startup
     _startup_ready = False
     _startup_phase = "starting"
+    _channel_monitor_bot_index = 0
+    _core_runtime_initialized = False
     logger.info("Starting webhook server...")
     startup_cleanup()
     clear_bot_runtime_state()
@@ -4761,6 +4800,7 @@ async def lifespan(app: FastAPI):
             startup_summary["skipped"].append(idx)
             webhook_secret_tokens.append(None)
             _record_bot_startup_issue(idx, "startup_skipped", "empty token")
+            _channel_monitor_bot_index = _next_channel_monitor_slot(_channel_monitor_bot_index, idx)
             continue
         if not _is_plausible_telegram_bot_token(token):
             message = "invalid Telegram bot token format; expected the token from BotFather, not a username"
@@ -4768,6 +4808,7 @@ async def lifespan(app: FastAPI):
             startup_summary["failed"].append(idx)
             webhook_secret_tokens.append(None)
             _record_bot_startup_issue(idx, "startup_config", message, error_type="InvalidTokenFormat")
+            _channel_monitor_bot_index = _next_channel_monitor_slot(_channel_monitor_bot_index, idx)
             continue
         try:
             bot_app, webhook_secret_token = await setup_application(token, idx)
@@ -4776,7 +4817,7 @@ async def lifespan(app: FastAPI):
             startup_summary["successful"].append(idx)
         except telegram.error.TelegramError as exc:
             logger.warning(
-                "Bot startup failure index=%d token_suffix=%s: %s",
+                "Bot startup failure index=%d token_suffix=%s; continuing with remaining slots: %s",
                 idx,
                 token[-6:],
                 redact_sensitive_text(exc),
@@ -4784,9 +4825,10 @@ async def lifespan(app: FastAPI):
             startup_summary["failed"].append(idx)
             webhook_secret_tokens.append(None)
             _record_bot_startup_issue(idx, "startup", exc)
+            _channel_monitor_bot_index = _next_channel_monitor_slot(_channel_monitor_bot_index, idx)
         except Exception as exc:
             logger.warning(
-                "Bot startup failure index=%d token_suffix=%s type=%s: %s",
+                "Bot startup failure index=%d token_suffix=%s type=%s; continuing with remaining slots: %s",
                 idx,
                 token[-6:],
                 exc.__class__.__name__,
@@ -4795,6 +4837,7 @@ async def lifespan(app: FastAPI):
             startup_summary["failed"].append(idx)
             webhook_secret_tokens.append(None)
             _record_bot_startup_issue(idx, "startup", exc)
+            _channel_monitor_bot_index = _next_channel_monitor_slot(_channel_monitor_bot_index, idx)
 
     successful_bot_apps = [bot_app for bot_app in bot_apps if bot_app is not None]
     if not successful_bot_apps:
@@ -4807,6 +4850,19 @@ async def lifespan(app: FastAPI):
         startup_summary["failed"],
         startup_summary["skipped"],
     )
+    if successful_bot_apps and _channel_monitor_bot_index is not None:
+        selected = next(
+            (idx for idx, bot_app in enumerate(bot_apps) if bot_app is not None),
+            None,
+        )
+        if selected is not None:
+            _channel_monitor_bot_index = selected
+            logger.info(
+                "[channel_ingestion] monitor_selected slot=%s username=@%s reason=%s",
+                selected,
+                getattr(getattr(bot_apps[selected], "bot", None), "username", "unknown"),
+                "primary_available" if selected == 0 else "primary_unavailable_failover",
+            )
     _validate_bot_slot_registry(len(bot_tokens))
     
     # Store in global registry for notification service access
@@ -10923,6 +10979,10 @@ async def process_webhook_request(request: Request, bot_registry_id: str):
         return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     _t0 = _time.monotonic()
+    runtime_bot_index = next(
+        (idx for idx, registry_id in _runtime_index_to_registry_id.items() if registry_id == bot_registry_id),
+        0,
+    )
     try:
         json_data = await request.json()
         update = Update.de_json(json_data, bot_app.bot)
@@ -11055,21 +11115,27 @@ async def process_webhook_request(request: Request, bot_registry_id: str):
             await bot_app.process_update(update)
 
         duration_ms = (_time.monotonic() - _t0) * 1000
-        record_webhook_result(bot_index=0, success=True, duration_ms=duration_ms)
-        if duration_ms > 1500:
+        record_webhook_result(bot_index=runtime_bot_index, success=True, duration_ms=duration_ms)
+        slow_threshold_ms = {
+            "inline_query": 750,
+            "callback": 1000,
+        }.get(update_kind, 2000)
+        if duration_ms > slow_threshold_ms:
             logger.warning(
-                "[WEBHOOK_SLOW] req=%s bot=%s kind=%s duration_ms=%.1f callback_data=%r",
+                "[WEBHOOK_SLOW] req=%s bot=%s slot=%s kind=%s duration_ms=%.1f threshold_ms=%s callback_data=%r",
                 request_id,
                 bot_registry_id,
+                runtime_bot_index,
                 update_kind,
                 duration_ms,
+                slow_threshold_ms,
                 callback_data_for_log,
             )
         logger.info("[%s] Bot %s: Webhook request processed successfully", request_id, bot_registry_id)
         return Response(status_code=status.HTTP_200_OK)
     except Exception as e:
         duration_ms = (_time.monotonic() - _t0) * 1000
-        record_webhook_result(bot_index=0, success=False, duration_ms=duration_ms)
+        record_webhook_result(bot_index=runtime_bot_index, success=False, duration_ms=duration_ms)
         logger.error(
             "[%s] Error processing webhook update for bot %s: %s",
             request_id, bot_registry_id, e, exc_info=True,
@@ -11201,7 +11267,7 @@ async def _build_setup_check() -> Dict[str, Any]:
     webhook_url = (Config.WEBHOOK_URL or "").rstrip("/")
     parsed_webhook = urllib.parse.urlparse(webhook_url)
     if not running_bots:
-        warnings.append("No bot applications are running. Check BOT_TOKEN/BOT_TOKENS.")
+        warnings.append("No bot applications are running. Check BOT_TOKEN and contiguous BOT_TOKEN_1..BOT_TOKEN_10 slots.")
     bad_bots = [
         bot for bot in runtime_bot_health
         if bot.get("telegram_health") not in {"ok", "webhook_warning"} and bot.get("username")

@@ -621,7 +621,9 @@ async def _get_active_bot_user_counts():
     """
     from webhook_server import get_active_runtime_bot_entries
 
-    active_bot_entries = await get_active_runtime_bot_entries(force_health=True)
+    # Runtime health snapshots have a short TTL; forcing Telegram API probes for
+    # every admin menu tap made this path needlessly slow.
+    active_bot_entries = await get_active_runtime_bot_entries()
 
     active_bots = [entry["username"] for entry in active_bot_entries]
     logger.info(
@@ -635,16 +637,16 @@ async def _get_active_bot_user_counts():
         if any(value for key, value in cleanup_stats.items() if key != "active_bots"):
             logger.info("Inactive bot memory cleanup from admin menu: %s", cleanup_stats)
 
+    counts = await db.get_user_counts_by_bot(active_bots)
     active_bot_list = []
     for entry in active_bot_entries:
         bot_username = entry["username"]
-        count = await db.get_users_count_by_bot(bot_username)
         active_bot_list.append({
             **entry,
-            "count": count,
+            "count": counts.get(bot_username.lower(), 0),
         })
 
-    untracked_count = await db.get_users_count_by_bot("_untracked_")
+    untracked_count = counts.get("_untracked_", 0)
     return active_bots, active_bot_list, untracked_count
 
 
@@ -2200,7 +2202,10 @@ async def reinitbots_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         tokens = getattr(Config, "BOT_TOKENS", []) or []
         if not tokens:
-            await update.message.reply_text("⚠️ No BOT_TOKENS configured.")
+            await update.message.reply_text(
+                "⚠️ No bot tokens configured. Set BOT_TOKEN and any contiguous "
+                "BOT_TOKEN_1, BOT_TOKEN_2, ... slots."
+            )
             return
 
         lines = ["🔍 *Webhook Secret Dry-Run* (no changes made)\n"]
@@ -2263,7 +2268,7 @@ async def reinitbots_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(
         "⚠️ *Bot Reinitialisation*\n\n"
         "This command refreshes each bot slot independently from the current "
-        "`BOT_TOKENS` configuration. Healthy slots stay online if another "
+        "`BOT_TOKEN` / numbered `BOT_TOKEN_N` configuration. Healthy slots stay online if another "
         "token fails. Use it after replacing a Telegram bot token.\n\n"
         "• `/reinitbots dryrun` — show expected webhook secret prefixes (no changes)\n"
         "• `/reinitbots confirm` — refresh each bot slot independently",

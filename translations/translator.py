@@ -145,11 +145,29 @@ class TranslationService:
         self._provider_backoff_seconds = 3600.0
         self._provider_cooldown_until = 0.0
         self._provider_cooldown_log_at = 0.0
-        self._provider_cooldown_seconds = 300.0
+        self._provider_throttle_failures = 0
+        self._provider_cooldown_base_seconds = 300.0
+        self._provider_cooldown_max_seconds = 3600.0
     
     def set_database(self, db):
         """Set the database instance for persistent caching."""
         self._db = db
+
+    def provider_cooldown_remaining(self) -> float:
+        """Seconds until another provider call is allowed, or zero if ready."""
+        try:
+            return max(0.0, self._provider_cooldown_until - asyncio.get_running_loop().time())
+        except RuntimeError:
+            return 0.0
+
+    def failure_backoff_remaining(self) -> float:
+        """Seconds until the next deferred text/language pair can be retried."""
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            return 0.0
+        pending = [retry_at - now for retry_at in self._failure_backoff.values() if retry_at > now]
+        return max(0.0, min(pending)) if pending else 0.0
 
     async def _wait_for_request_slot(self) -> bool:
         """Reserve a provider call while keeping starts below its burst limit."""
@@ -272,6 +290,8 @@ class TranslationService:
                 return translator.translate(protected_text)
             
             translated = await loop.run_in_executor(self._executor, _translate_sync)
+
+            self._provider_throttle_failures = 0
             
             # Restore placeholders after translation
             translated = restore_placeholders(translated, placeholder_map)
@@ -296,15 +316,22 @@ class TranslationService:
             while len(self._failure_backoff) > 2048:
                 self._failure_backoff.popitem(last=False)
             if self._is_provider_throttling_error(e):
-                cooldown_until = loop.time() + self._provider_cooldown_seconds
+                self._provider_throttle_failures += 1
+                cooldown_seconds = min(
+                    self._provider_cooldown_max_seconds,
+                    self._provider_cooldown_base_seconds
+                    * (2 ** min(self._provider_throttle_failures - 1, 4)),
+                )
+                cooldown_until = loop.time() + cooldown_seconds
                 self._provider_cooldown_until = max(
                     self._provider_cooldown_until,
                     cooldown_until,
                 )
                 if loop.time() >= self._provider_cooldown_log_at:
                     logger.warning(
-                        "Translation provider cooldown active for %.0fs after throttling",
-                        self._provider_cooldown_seconds,
+                        "Translation provider cooldown active for %.0fs after throttling (streak=%d)",
+                        cooldown_seconds,
+                        self._provider_throttle_failures,
                     )
                     self._provider_cooldown_log_at = cooldown_until
             logger.warning(
