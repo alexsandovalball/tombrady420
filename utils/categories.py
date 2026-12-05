@@ -21,7 +21,6 @@ CATEGORIES = {
         "LIGHTDEPS", "LIGHTASSIST", "LOWS",
         "MOONROCKS AND SNOWCAPS"
     ],
-    "DATEDPROOFS": [],
     "CLIENTTOUCHDOWNS": [],
     "ANNOUNCEMENTS": []
 }
@@ -285,6 +284,7 @@ _CATALOG_UI_TEXT = {
 # Categories to exclude from "All Products" view
 # Add category names here to hide them from the "All Products" button/view
 # while keeping them accessible when browsing categories directly
+# Keep retired Dated Proofs records out of the public product feed.
 EXCLUDED_FROM_ALL_PRODUCTS = ["DATEDPROOFS", "CLIENTTOUCHDOWNS", "ANNOUNCEMENTS"]
 
 # Categories to exclude from triggering notifications
