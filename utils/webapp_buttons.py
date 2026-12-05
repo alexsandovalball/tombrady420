@@ -1,4 +1,4 @@
-"""Helpers for Telegram Mini App launch buttons."""
+"""Helpers for website links in Telegram keyboards."""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ from typing import Optional
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    WebAppInfo,
 )
 
 from configs.config import Config
 from translations.translator import get_translated_string_async
-from utils.deeplinks import build_webapp_shell_url
+from utils.deeplinks import build_webapp_product_url, normalize_webapp_url
 
 
 def build_webapp_button(
@@ -20,13 +19,14 @@ def build_webapp_button(
     *,
     product_id: Optional[int] = None,
 ) -> Optional[InlineKeyboardButton]:
-    """Return a Telegram Mini App button when the WebApp URL is configured."""
-    url = build_webapp_shell_url(Config.WEB_APP_URL, product_id=product_id)
+    """Return a public website link independent of the sending bot."""
+    origin = Config.STOREFRONT_DOMAIN or Config.WEB_APP_URL
+    url = normalize_webapp_url(origin) if product_id is None else build_webapp_product_url(origin, product_id)
 
     if not url:
         return None
 
-    return InlineKeyboardButton(text, web_app=WebAppInfo(url=url))
+    return InlineKeyboardButton(text, url=url)
 
 
 async def build_welcome_keyboard(
@@ -34,7 +34,7 @@ async def build_welcome_keyboard(
     *,
     is_subscribed: bool,
 ) -> InlineKeyboardMarkup:
-    """Build the shared welcome keyboard with Mini App and in-bot entry points."""
+    """Build the shared welcome keyboard with website and in-bot entry points."""
     open_shop_text = await get_translated_string_async("open_shop", user_lang)
     browse_in_bot_text = await get_translated_string_async("browse_in_bot", user_lang)
     change_language_text = await get_translated_string_async("change_language", user_lang)
@@ -61,7 +61,7 @@ async def build_welcome_keyboard(
 
 
 async def build_catalog_keyboard(user_lang: str) -> InlineKeyboardMarkup:
-    """Build a compact navigation keyboard with Mini App access where available."""
+    """Build a compact navigation keyboard with website access where available."""
     browse_in_bot_text = await get_translated_string_async("browse_in_bot", user_lang)
     keyboard_buttons: list[list[InlineKeyboardButton]] = []
 

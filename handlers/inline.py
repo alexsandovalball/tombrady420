@@ -18,6 +18,7 @@ from telegram import (
     InlineQueryResultCachedVideo,
     InlineQueryResultPhoto,
     InputTextMessageContent,
+    LinkPreviewOptions,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
@@ -26,7 +27,7 @@ from telegram.ext import ContextTypes
 
 from database import Database
 from configs.config import Config
-from utils.deeplinks import build_bot_product_url, build_webapp_product_url
+from utils.deeplinks import build_bot_product_url, build_webapp_product_url, normalize_webapp_url
 from utils.fuzzy_search import fuzzy_search_products
 from utils.helpers import get_bot_username, escape_markdown_v1, get_bot_specific_file_id
 
@@ -668,9 +669,19 @@ async def _handle_empty_query(
     results: List[InlineQueryResult] = []
 
     # Keep inline mode useful without showing the removed browse/tips/category articles.
-    web_app_url = Config.WEB_APP_URL
-    if web_app_url and bot_username:
-        results.append(_build_webapp_article(bot_username, web_app_url))
+    homepage_url = normalize_webapp_url(Config.STOREFRONT_DOMAIN or Config.WEB_APP_URL)
+    if homepage_url:
+        if bot_username:
+            results.append(_build_webapp_article(bot_username, homepage_url))
+        results.append(InlineQueryResultArticle(
+            id="share_homepage",
+            title="Share Website",
+            description=homepage_url,
+            input_message_content=InputTextMessageContent(
+                message_text=homepage_url,
+                link_preview_options=LinkPreviewOptions(url=homepage_url, prefer_large_media=True),
+            ),
+        ))
 
     try:
         products = await _get_cached_products()
