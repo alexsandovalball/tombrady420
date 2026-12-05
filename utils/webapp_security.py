@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl
 
@@ -29,7 +30,7 @@ class TelegramUser(BaseModel):
     photo_url: Optional[str] = None
 
 
-def verify_init_data(init_data: str, bot_token: str) -> bool:
+def verify_init_data(init_data: str, bot_token: str, *, max_age: int = 3600) -> bool:
     """
     Verify Telegram WebApp initData using HMAC-SHA256.
     
@@ -52,7 +53,16 @@ def verify_init_data(init_data: str, bot_token: str) -> bool:
     """
     try:
         # Parse init_data as URL query string
-        parsed_data = dict(parse_qsl(init_data))
+        if len(init_data) > 16384:
+            return False
+        pairs = parse_qsl(init_data, max_num_fields=32)
+        parsed_data = dict(pairs)
+        if len(parsed_data) != len(pairs):
+            return False
+        auth_date = int(parsed_data.get("auth_date", "0"))
+        age = time.time() - auth_date
+        if auth_date <= 0 or not -60 <= age <= max_age:
+            return False
         
         # Extract hash (the signature we need to verify)
         received_hash = parsed_data.get('hash')
@@ -94,6 +104,8 @@ def verify_init_data(init_data: str, bot_token: str) -> bool:
 
         return is_valid
         
+    except (ValueError, TypeError):
+        return False
     except Exception as e:
         logger.exception(f"Error verifying initData: {e}")
         return False

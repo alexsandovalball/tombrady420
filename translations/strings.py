@@ -45,7 +45,7 @@ def get_strings():
         "subcategory_solventless":              "🌿 Solventless",
         "subcategory_live_resin_and_extracts":  "🔥 Live Resin & Extracts",
         "subcategory_oils_and_isolates":        "💧 Oils & Isolates",
-        "subcategory_hash_and_kief":            "🍵 Hash & Kief",
+        "subcategory_hash_and_kief":            "Hashish",
         "subcategory_others":                   "📦 Others",
         
         # Subcategory names - PREROLLS

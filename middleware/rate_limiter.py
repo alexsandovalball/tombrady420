@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import time as _time
+from ipaddress import ip_address
 from collections import OrderedDict
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -64,12 +65,15 @@ _permanent_ip_blocks: set = set()
 def get_client_ip(request: Request) -> str:
     """Extract the real client IP from a Starlette Request."""
     if _TRUST_PROXY_HEADERS:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
-        real_ip = request.headers.get("X-Real-IP")
-        if real_ip:
-            return real_ip.strip()
+        candidates = (
+            request.headers.get("X-Forwarded-For", "").split(",", 1)[0],
+            request.headers.get("X-Real-IP", ""),
+        )
+        for candidate in candidates:
+            try:
+                return str(ip_address(candidate.strip()))
+            except ValueError:
+                continue
     return (
         request.client.host if request.client else "unknown"
     )

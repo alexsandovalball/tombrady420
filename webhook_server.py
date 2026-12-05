@@ -128,7 +128,6 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 _TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
-_TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _is_plausible_telegram_bot_token(token: Any) -> bool:
@@ -1283,10 +1282,8 @@ def get_bot_applications() -> List[Application]:
 # previous token is simply gone, which is safe because Telegram will always use
 # the new token after set_webhook() succeeds.
 #
-# Structure: { bot_index: [previous_secret_or_None, current_secret_or_None] }
-# history[bot_index][0] = previous token (for tolerance window)
-# history[bot_index][1] = current token at time of last reinit (informational)
-_webhook_secret_history: Dict[object, List[Optional[str]]] = {}
+# Keyed by stable registry ID; each entry holds the prior secret and its deadline.
+_webhook_secret_history: Dict[str, tuple[str, float]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -1375,20 +1372,6 @@ def _secret_fingerprint(value: Optional[str]) -> str:
     if not isinstance(value, str) or not value:
         return "none"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-
-
-def get_client_ip(request: Request) -> str:
-    """Return the original client IP when the app is behind a proxy."""
-    if _TRUST_PROXY_HEADERS:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
-        real_ip = request.headers.get("X-Real-IP")
-        if real_ip:
-            return real_ip.strip()
-    return (
-        request.client.host if request.client else "unknown"
-    )
 
 
 def _first_header(request: Request, names: List[str]) -> str:
@@ -2377,7 +2360,6 @@ async def reinitialize_bots(fastapi_app=None) -> dict:
             if old_app is not None:
                 old_registry_id = (getattr(old_app, "bot_data", {}) or {}).get("bot_registry_id")
             previous_secret = secrets_for_slots[idx]
-            _webhook_secret_history[idx] = [previous_secret, None]
 
             if not _is_plausible_telegram_bot_token(token):
                 message = "invalid Telegram bot token format; expected the token from BotFather, not a username"
@@ -2391,9 +2373,10 @@ async def reinitialize_bots(fastapi_app=None) -> dict:
             try:
                 replacement, webhook_secret_token = await setup_application(token, bot_index=idx)
                 new_registry_id = _runtime_index_to_registry_id.get(idx)
-                _webhook_secret_history[idx] = [previous_secret, webhook_secret_token]
                 if new_registry_id:
-                    _webhook_secret_history[new_registry_id] = [previous_secret, webhook_secret_token]
+                    _webhook_secret_history.pop(new_registry_id, None)
+                    if new_registry_id == old_registry_id and previous_secret and previous_secret != webhook_secret_token:
+                        _webhook_secret_history[new_registry_id] = (previous_secret, _time.monotonic() + 60)
 
                 # Publish the replacement before stopping the old app. The
                 # webhook path is stable, so in-flight requests remain routable.
@@ -2460,12 +2443,10 @@ async def setup_application(bot_token: str, bot_index: int = 0):
 
     slot_id = _slot_id_for_bot_index(bot_index)
     slot_name = f"bot_token_{slot_id}"
-    token_suffix = bot_token[-6:] if bot_token else "empty"
     logger.info(
-        "Bot startup begin index=%d slot=%s token_suffix=%s",
+        "Bot startup begin index=%d slot=%s",
         bot_index,
         slot_name,
-        token_suffix,
         extra={"bot_slot": slot_id, "bot_name": slot_name},
     )
     
@@ -2499,9 +2480,8 @@ async def setup_application(bot_token: str, bot_index: int = 0):
         await bot_app.start()
     except telegram.error.TelegramError as exc:
         logger.warning(
-            "Bot startup failure index=%d token_suffix=%s during initialize/start: %s",
+            "Bot startup failure index=%d during initialize/start: %s",
             bot_index,
-            token_suffix,
             redact_sensitive_text(exc),
         )
         try:
@@ -2511,9 +2491,8 @@ async def setup_application(bot_token: str, bot_index: int = 0):
         raise
     except Exception as exc:
         logger.warning(
-            "Bot startup failure index=%d token_suffix=%s during initialize/start: %s",
+            "Bot startup failure index=%d during initialize/start: %s",
             bot_index,
-            token_suffix,
             redact_sensitive_text(exc),
         )
         try:
@@ -4817,9 +4796,8 @@ async def lifespan(app: FastAPI):
             startup_summary["successful"].append(idx)
         except telegram.error.TelegramError as exc:
             logger.warning(
-                "Bot startup failure index=%d token_suffix=%s; continuing with remaining slots: %s",
+                "Bot startup failure index=%d; continuing with remaining slots: %s",
                 idx,
-                token[-6:],
                 redact_sensitive_text(exc),
             )
             startup_summary["failed"].append(idx)
@@ -4828,9 +4806,8 @@ async def lifespan(app: FastAPI):
             _channel_monitor_bot_index = _next_channel_monitor_slot(_channel_monitor_bot_index, idx)
         except Exception as exc:
             logger.warning(
-                "Bot startup failure index=%d token_suffix=%s type=%s; continuing with remaining slots: %s",
+                "Bot startup failure index=%d type=%s; continuing with remaining slots: %s",
                 idx,
-                token[-6:],
                 exc.__class__.__name__,
                 redact_sensitive_text(exc),
             )
@@ -8969,11 +8946,10 @@ def _remember_webapp_session(init_data: str) -> str:
 
 
 def _get_webapp_session_init_data(request: Request) -> str:
-    """Resolve initData from the short-lived WebApp session cookie/query token."""
+    """Resolve initData from the short-lived session cookie or header."""
     token = (
         request.cookies.get(WEBAPP_SESSION_COOKIE)
         or request.headers.get("X-WebApp-Session")
-        or request.query_params.get("session")
     )
     if not token:
         return ""
@@ -8994,7 +8970,7 @@ def _get_webapp_session_init_data(request: Request) -> str:
 
 def _get_validated_init_data(request: Request, allow_preview: bool = False) -> tuple:
     """
-    Validate Telegram WebApp initData from header or query params.
+    Validate Telegram WebApp initData from a header or session.
     
     Args:
         request: FastAPI request object
@@ -9009,22 +8985,6 @@ def _get_validated_init_data(request: Request, allow_preview: bool = False) -> t
     if not init_data:
         init_data = _get_webapp_session_init_data(request)
     
-    # If not in header, try query params with robust extraction
-    if not init_data:
-        # Use urllib to parse raw query string to avoid FastAPI/Starlette auto-decoding quirks
-        # that might break the hash validation
-        if request.url.query:
-            try:
-                qs = urllib.parse.parse_qs(request.url.query)
-                if "init_data" in qs:
-                    init_data = qs["init_data"][0]
-            except (ValueError, KeyError, IndexError) as e:
-                logger.debug(f"Failed to parse init_data from raw query string: {e}")
-        
-        # Fallback to standard FastAPI extraction if manual parsing failed
-        if not init_data:
-            init_data = request.query_params.get("init_data")
-    
     if not init_data:
         if allow_preview:
             logger.debug("No initData provided, allowing preview mode access")
@@ -9038,7 +8998,7 @@ def _get_validated_init_data(request: Request, allow_preview: bool = False) -> t
     
     # Try to validate against each bot token
     for idx, token in enumerate(bot_tokens):
-        if verify_init_data(init_data, token):
+        if verify_init_data(init_data, token, max_age=WEBAPP_SESSION_TTL_SECONDS):
             if len(bot_tokens) > 1:
                 logger.debug(f"InitData validated successfully with bot token {idx}")
             return init_data, idx
@@ -10574,8 +10534,18 @@ async def webapp_logs(request: Request):
         init_data, _ = _get_validated_init_data(request, allow_preview=True)
         await _check_user_not_blocked(init_data, get_client_ip(request))
         
-        data = await request.json()
-        logs = data.get("logs", [])
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 64 * 1024:
+                raise HTTPException(status_code=413, detail="Telemetry payload too large")
+            body.extend(chunk)
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            raise HTTPException(status_code=400, detail="Invalid telemetry JSON")
+        logs = data.get("logs", []) if isinstance(data, dict) else None
+        if not isinstance(logs, list) or len(logs) > 200 or any(not isinstance(entry, dict) for entry in logs):
+            raise HTTPException(status_code=400, detail="Invalid telemetry batch")
         
         if not logs:
             return _json_no_store({"success": True, "message": "No logs to process"})
@@ -10608,6 +10578,8 @@ async def webapp_logs(request: Request):
                 product_id = None
             taxonomy = taxonomy_map.get(product_id or -1, {})
             enriched.update({
+                "user_id": telegram_user_id,
+                "username": user_data.username if user_data else None,
                 "visitor_hash": visitor_hash,
                 "server_session_hash": server_session_hash,
                 "country": location["country"],
@@ -10660,14 +10632,11 @@ async def webapp_logs(request: Request):
                 )
             )
             # Log at appropriate level based on status
-            if expected_admin_denial:
-                logger.info(log_msg + " expected_admin_denial=true")
-            elif status == "error" or error:
-                logger.error(log_msg)
-            elif status == "warning":
-                logger.warning(log_msg)
-            else:
-                logger.info(log_msg)
+            logger.info(
+                "[client telemetry] event=%r expected_admin_denial=%s",
+                redact_sensitive_text(log_msg)[:2048],
+                expected_admin_denial,
+            )
         
         return _json_no_store({"success": True, "processed": len(enriched_logs), "persisted": persisted})
         
@@ -10757,30 +10726,17 @@ async def track_webapp_user(request: Request):
     user database for analytics and tracking purposes.
     """
     try:
-        init_data, bot_index = _get_validated_init_data(request, allow_preview=True)
+        user, bot_index, init_data = _get_authenticated_webapp_user(request)
         await _check_user_not_blocked(init_data, get_client_ip(request))
         
         data = await request.json()
-        user_id = data.get("user_id")
-        username = data.get("username")
-        first_name = data.get("first_name")
-        last_name = data.get("last_name")
+        user_id = user.id
+        username = user.username
+        first_name = user.first_name
+        last_name = user.last_name
         raw_language = str(data.get("language_code") or "").split("-", 1)[0].strip().lower()
         requested_language = raw_language if raw_language in SUPPORTED_LANGUAGES else ""
         language_source = str(data.get("language_source") or "").strip().lower()
-        
-        # Try to extract user info from initData if not in request body
-        if not user_id and init_data:
-            parsed_data = parse_init_data(init_data)
-            user_data = parsed_data.get("user")
-            if isinstance(user_data, TelegramUser):
-                user_id = user_data.id
-                username = username or user_data.username
-                first_name = first_name or user_data.first_name
-                last_name = last_name or user_data.last_name
-        
-        if not user_id:
-            return _json_no_store({"success": False, "message": "No user_id available"})
         
         # Reject blocked users — do not re-register them in the database
         if await is_user_blocked_cached(
@@ -10803,8 +10759,7 @@ async def track_webapp_user(request: Request):
                 # Use the specific bot that validated this request
                 bot_app = bot_apps[bot_index]
             else:
-                # bot_index == -1: preview/unauthenticated mode, fall back to primary bot
-                bot_app = next((candidate for candidate in bot_apps if candidate is not None), None)
+                bot_app = None
             if hasattr(bot_app, 'bot') and hasattr(bot_app.bot, 'username'):
                 bot_username = bot_app.bot.username
         
@@ -10922,8 +10877,11 @@ async def process_webhook_request(request: Request, bot_registry_id: str):
         # are not immediately rejected.  History is in-memory only and expires on
         # restart, so this does not weaken long-term security.
         if not token_valid:
-            prev_entry: Optional[List[Optional[str]]] = _webhook_secret_history.get(bot_registry_id)
-            prev_token: Optional[str] = prev_entry[0] if (prev_entry and len(prev_entry) > 0) else None
+            prev_entry = _webhook_secret_history.get(bot_registry_id)
+            if prev_entry and prev_entry[1] <= _time.monotonic():
+                _webhook_secret_history.pop(bot_registry_id, None)
+                prev_entry = None
+            prev_token = prev_entry[0] if prev_entry else None
             if prev_token and isinstance(incoming_token, str):
                 token_valid = secrets.compare_digest(
                     incoming_token.encode(), prev_token.encode()
@@ -10964,10 +10922,11 @@ async def process_webhook_request(request: Request, bot_registry_id: str):
             metrics.record("webhook_401", 0)
             return Response(status_code=status.HTTP_401_UNAUTHORIZED)
     else:
-        logger.debug(
-            "No secret token configured for registry bot %s; skipping header verification.",
+        logger.error(
+            "No webhook secret configured for registry bot %s; refusing dispatch.",
             bot_registry_id,
         )
+        return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     if not _bot_applications_by_registry_id:
         logger.error("[%s] Bot applications not initialized", request_id)

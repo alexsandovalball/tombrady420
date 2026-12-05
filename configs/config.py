@@ -451,8 +451,6 @@ class ConfigClass:
             raise ConfigError(error_message)
         
         logger.info("✅ Configuration validation successful")
-        if self.BOT_TOKEN:
-            logger.info(f"  - Primary bot token: {'*' * 10}{self.BOT_TOKEN[-5:]}")
         logger.info(f"  - Total bot instances: {len(self.BOT_TOKENS)}")
         for idx, token in enumerate(self.BOT_TOKENS):
             token_id = token.split(':')[0] if ':' in token else 'INVALID_FORMAT'
