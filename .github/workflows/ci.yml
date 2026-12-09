@@ -23,10 +23,54 @@ jobs:
         with:
           node-version: "22"
       - run: node --check webapp/app.js
-      - name: Audit resolved Python dependencies
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependency auditor
+        id: auditor
+        run: python -m pip install pip-audit
+      - name: Resolve application dependencies without installing them
         run: |
-          python -m pip install pip-audit
-          python -m pip_audit
+          python -m pip install --dry-run --ignore-installed --only-binary=:all: \
+            --report "${RUNNER_TEMP}/dependency-report.json" -r requirements.txt
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          report = json.loads((tmp / "dependency-report.json").read_text())
+          resolved = sorted(
+              f"{item['metadata']['name']}=={item['metadata']['version']}"
+              for item in report["install"]
+          )
+          if not resolved:
+              raise SystemExit("Dependency resolution returned no packages")
+          (tmp / "resolved-requirements.txt").write_text("\n".join(resolved) + "\n")
+          PY
+      - name: Audit resolved application dependencies
+        run: python -m pip_audit --strict --no-deps --disable-pip -r "${RUNNER_TEMP}/resolved-requirements.txt"
+      - name: Audit CI tooling separately
+        if: ${{ !cancelled() && steps.auditor.outcome == 'success' }}
+        run: python -m pip_audit --strict
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Scan tracked files for secrets
         run: |
           python -m pip install detect-secrets

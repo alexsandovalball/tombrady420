@@ -4860,16 +4860,9 @@ async def lifespan(app: FastAPI):
 
     logger.debug("[bots_config] Secret-token overrides disabled; bot_registry is the only webhook-secret source")
 
-    # Retire stale bot-specific database records after the runtime list is known.
-    # This keeps admin user menus tied to the current 10 loaded bots instead of
-    # old usernames left behind by token switches or removed bot slots.
-    try:
-        cleanup_stats = await _catalog_db.forget_inactive_bot_memory(get_bot_usernames())
-        if any(value for key, value in cleanup_stats.items() if key != "active_bots"):
-            logger.info("[bot_cleanup] startup retired inactive bot memory stats=%s", cleanup_stats)
-    except Exception as exc:
-        logger.warning("[bot_cleanup] startup cleanup skipped: %s", exc, exc_info=True)
-    
+    # Startup results only describe availability. Keep saved data for missing
+    # bots; retirement requires a separate confirmed action or identity change.
+
     # Log bot usernames for debugging
     for idx, bot_app in enumerate(bot_apps):
         if bot_app is None:

@@ -632,11 +632,7 @@ async def _get_active_bot_user_counts():
         [f"Bot {entry['index']}: @{entry['username']}" for entry in active_bot_entries],
     )
 
-    if active_bots:
-        cleanup_stats = await db.forget_inactive_bot_memory(active_bots)
-        if any(value for key, value in cleanup_stats.items() if key != "active_bots"):
-            logger.info("Inactive bot memory cleanup from admin menu: %s", cleanup_stats)
-
+    # Health filters what the menu displays; it does not authorize retirement.
     counts = await db.get_user_counts_by_bot(active_bots)
     active_bot_list = []
     for entry in active_bot_entries:
