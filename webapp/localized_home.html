@@ -24,7 +24,7 @@
     <link rel="preconnect" href="https://telegram.org" crossorigin>
     <link rel="dns-prefetch" href="https://telegram.org">
     <script src="/assets/telegram-miniapp-bridge.js?v=20260717-botfather-bridge-v1"></script>
-    <script src="/assets/media-previews.js?v=20260925-bandwidth-v1" defer></script>
+    <script src="/assets/media-previews.js?v=20261209-poster" defer></script>
     <script>
         (function () {
             var isTelegramWebApp = false;
@@ -95,6 +95,15 @@
         .contact-links a.primary { background: #2f9e55; color: #fff; border-color: #2f9e55; }
         .contact-links svg, .contact-links .icon { width: 16px; height: 16px; flex: 0 0 16px; }
         .admin-panel details summary { cursor: pointer; font-weight: 700; margin-bottom: .35rem; }
+        .localized-home :focus-visible { outline: 3px solid #165c92; outline-offset: 3px; }
+        .localized-home .language-switch a { min-height: 44px; display: inline-flex; align-items: center; }
+        .localized-home .category-grid a { min-width: 0; overflow-wrap: anywhere; }
+        @media (max-width: 480px) {
+            .localized-home .category-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+            .localized-home .category-grid a { padding: .65rem .75rem; }
+            .localized-home .product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
+            .localized-home .product-grid span { overflow-wrap: anywhere; }
+        }
     </style>
 </head>
 <body>
@@ -281,30 +290,38 @@
 
             async function runSearch(query) {
                 if (activeRequest) activeRequest.abort();
-                activeRequest = new AbortController();
+                var request = new AbortController();
+                activeRequest = request;
                 status.textContent = labels.searching;
                 results.replaceChildren();
 
                 try {
                     var response = await fetch(
                         '/api/search?q=' + encodeURIComponent(query) + '&limit=24&lang={{ seo_lang or "en" }}',
-                        { signal: activeRequest.signal, credentials: 'same-origin', headers: { Accept: 'application/json' } }
+                        { signal: request.signal, credentials: 'same-origin', headers: { Accept: 'application/json' } }
                     );
                     if (!response.ok) throw new Error('search failed');
                     var payload = await response.json();
                     var items = Array.isArray(payload.items) ? payload.items : [];
+                    if (activeRequest !== request) return;
                     renderItems(items);
                     status.textContent = items.length ? String(payload.total || items.length) + ' ' + labels.results : labels.noResults;
                 } catch (err) {
-                    if (err && err.name === 'AbortError') return;
+                    if (activeRequest !== request || (err && err.name === 'AbortError')) return;
                     status.textContent = labels.error;
                 } finally {
-                    activeRequest = null;
+                    if (activeRequest === request) activeRequest = null;
                 }
             }
 
             toggle.addEventListener('click', function () {
                 setOpen(panel.hidden, panel.hidden);
+            });
+            panel.addEventListener('keydown', function (event) {
+                if (event.key === 'Escape') {
+                    setOpen(false, false);
+                    toggle.focus();
+                }
             });
             form.addEventListener('submit', function (event) {
                 event.preventDefault();

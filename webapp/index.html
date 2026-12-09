@@ -2,16 +2,13 @@
 <html lang="{{ seo_lang or 'en' }}">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ seo_title }}</title>
     <meta name="description" content="{{ seo_desc }}">
-    <link rel="canonical" href="{{ seo_url }}">
-    {% for alternate in seo_alternates or [] %}<link rel="alternate" hreflang="{{ alternate.language }}" href="{{ alternate.href }}">
-    {% endfor %}
+
 
     <!-- Additional SEO meta tags -->
-    <meta name="robots" content="index, follow">
-    <meta name="googlebot" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+    <meta name="robots" content="noindex, follow">
     <meta name="author" content="Top Shelf Cali Plug">
     <meta name="theme-color" content="#2481cc">
 
@@ -35,8 +32,6 @@
     <meta name="twitter:image" content="{{ seo_image }}">
     <meta name="twitter:image:alt" content="{{ seo_title }}">
 
-    <!-- Schema.org Rich Snippet -->
-    <script type="application/ld+json">{{ seo_schema | safe }}</script>
 
     <!-- Browser icons -->
     <link rel="icon" type="image/svg+xml" href="/assets/site-icon.svg?v=20260805-football-emoji-canonical-v2">
@@ -49,7 +44,7 @@
     <!-- Preconnect to Telegram CDN for faster script loading when embedded -->
     <link rel="preconnect" href="https://telegram.org" crossorigin>
     <link rel="dns-prefetch" href="https://telegram.org">
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
     <link rel="stylesheet" href="/assets/style.css?v=20260805-admin-monitor-v2">
 </head>
 <body class="unified-storefront-ui">
@@ -118,7 +113,7 @@
         <div id="breadcrumb" class="breadcrumb" style="display: none;"></div>
 
         <!-- Main Content Area -->
-        <div id="main-content">
+        <main id="main-content">
             <!-- Welcome View -->
             <div id="welcome-view" class="view" style="display: none;">
                 <div class="welcome-message">
@@ -158,10 +153,10 @@
             <div id="search-view" class="view" style="display: none;">
                 <div class="section">
                     <div class="search-box">
-                        <input type="text" id="search-input" data-i18n-placeholder="search_placeholder" placeholder="Search products..." autocomplete="off">
+                        <input type="search" aria-label="{{ ui.search_placeholder if ui else 'Search products' }}" enterkeyhint="search" id="search-input" data-i18n-placeholder="search_placeholder" placeholder="Search products..." autocomplete="off">
                         <button id="search-submit-btn" class="btn btn-primary" data-i18n="search_button">Search</button>
                     </div>
-                    <p id="search-status" class="hint"></p>
+                    <p id="search-status" role="status" class="hint"></p>
                     <div id="search-results" class="product-grid"></div>
                     <div id="search-pagination" class="pagination"></div>
                 </div>
@@ -198,7 +193,7 @@
                     <div id="product-detail-content"></div>
                 </div>
             </div>
-        </div>
+        </main>
 
         <!-- Footer Actions -->
         <div class="footer-actions">
@@ -206,6 +201,6 @@
         </div>
     </div>
 
-    <script src="/assets/app.js?v=20260919-admin-compact-v2"></script>
+    <script defer src="/assets/app.js?v=20260919-admin-compact-v2"></script>
 </body>
 </html>

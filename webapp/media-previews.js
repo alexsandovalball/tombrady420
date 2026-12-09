@@ -19,6 +19,12 @@
     function prepare(video) {
         if (!video || video.dataset.previewReady === '1') return;
         video.dataset.previewReady = '1';
+        // A linked card's poster already provides its preview.
+        if (video.poster && !video.controls && video.closest('a')) {
+            video.preload = 'none';
+            video.classList.add('loaded');
+            return;
+        }
         video.preload = 'metadata';
         video.addEventListener('loadedmetadata', function () {
             try {

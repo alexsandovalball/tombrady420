@@ -7453,8 +7453,6 @@ async def serve_robots_txt(request: Request):
         "Disallow: /admin/\n"
         "Disallow: /webhook\n"
         "Disallow: /webhook/\n"
-        "Disallow: /webapp\n"
-        "Disallow: /webapp/\n"
         "\n"
         "User-agent: AhrefsBot\n"
         "Allow: /\n"
