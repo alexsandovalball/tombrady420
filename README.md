@@ -97,12 +97,8 @@ main.py                Polling entry point and bot command setup
 webhook_server.py      FastAPI app, startup, webhooks, API, SEO, media streaming
 ```
 
-Focused regression tests live in `tests/` and cover bot health contracts and
-runtime safety boundaries. Run them in the project environment with:
-
-```powershell
-python -m pytest -q
-```
+CI checks Python and JavaScript syntax, audits dependencies, and scans for secrets.
+Use `scripts/runtime_smoke_check.py` and `scripts/seo_smoke_check.py` for deployment checks.
 
 ## Core Behavior
 

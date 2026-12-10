@@ -96,6 +96,7 @@ def _format_admin_status_message(snapshot: dict) -> str:
         "🤖 Bots",
         f"• Online: {_fmt_count(bot_health_summary.get('online', len(active_bots)))}/{_fmt_count(bot_health_summary.get('configured', len(runtime_bots)))} configured",
         f"• Active Telegram sessions: {_fmt_count(bot_health_summary.get('active', len(active_bots)))}/{_fmt_count(bot_health_summary.get('configured', len(runtime_bots)))}",
+        f"• Inactive: {_fmt_count(bot_health_summary.get('inactive'))} | Unknown: {_fmt_count(bot_health_summary.get('unknown'))}",
         f"• Down/unhealthy: {_fmt_count(bot_health_summary.get('down'))}/{_fmt_count(bot_health_summary.get('unhealthy', len(unhealthy_bots)))}",
         f"• Registry active: {_fmt_count(summary.get('bot_registry_active'))}",
     ]
@@ -130,7 +131,7 @@ def _format_admin_status_message(snapshot: dict) -> str:
             detail_bots.append(bot)
         for bot in detail_bots[:10]:
             username = f"@{bot.get('username')}" if bot.get("username") else "not started"
-            health = bot.get("telegram_health") or "unknown"
+            health = (bot.get("telegram_health") or "unknown").replace("_", " ")
             error = bot.get("telegram_error") or bot.get("webhook_last_error") or ""
             pending = bot.get("webhook_pending")
             detail = f"• #{bot.get('index')} {username}: {health}"
@@ -590,22 +591,22 @@ async def build_users_bot_selection_menu():
     
     message = f"📊 **User Management by Bot Instance**\n\n"
     message += f"Total Users: {total_users}\n"
-    message += f"Active Bot Instances: {active_bots_count}\n"
+    message += f"Online Bot Instances: {active_bots_count}\n"
     
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
-        message += f"ℹ️ {bots_without_users} active bot(s) have no users yet\n"
+        message += f"ℹ️ {bots_without_users} online bot(s) have no users yet\n"
     
     message += f"\nSelect a bot to manage its users:"
     
     # Non-markdown version
     message_no_md = f"📊 User Management by Bot Instance\n\n"
     message_no_md += f"Total Users: {total_users}\n"
-    message_no_md += f"Active Bot Instances: {active_bots_count}\n"
+    message_no_md += f"Online Bot Instances: {active_bots_count}\n"
     
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
-        message_no_md += f"ℹ️ {bots_without_users} active bot(s) have no users yet\n"
+        message_no_md += f"ℹ️ {bots_without_users} online bot(s) have no users yet\n"
     
     message_no_md += f"\nSelect a bot to manage its users:"
     
@@ -673,15 +674,15 @@ async def build_botusers_selection_menu(notice: str = ""):
 
     message = "📊 **Bot Users by Instance**\n\n"
     message += f"Total Users: {total_users}\n"
-    message += f"Active Bot Instances: {active_bots_count}\n"
+    message += f"Online Bot Instances: {active_bots_count}\n"
 
     message_no_md = "📊 Bot Users by Instance\n\n"
     message_no_md += f"Total Users: {total_users}\n"
-    message_no_md += f"Active Bot Instances: {active_bots_count}\n"
+    message_no_md += f"Online Bot Instances: {active_bots_count}\n"
 
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
-        line = f"ℹ️ {bots_without_users} active bot(s) have no users yet\n"
+        line = f"ℹ️ {bots_without_users} online bot(s) have no users yet\n"
         message += line
         message_no_md += line
 

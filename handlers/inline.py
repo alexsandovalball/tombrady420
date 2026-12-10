@@ -54,7 +54,6 @@ _user_query_tasks_lock = asyncio.Lock()
 # Centralised here so both the per-page slicer and the final answer cap
 # stay in sync without touching helper builders individually.
 INLINE_PAGE_SIZE = 10
-_INLINE_PAGE_SIZE = INLINE_PAGE_SIZE  # Internal alias kept for backward compat
 # Keep inline startup snappy; rich media should degrade quickly rather than
 # making Telegram wait too long before the picker opens.
 _INLINE_MEDIA_RESOLVE_TIMEOUT = 0.8

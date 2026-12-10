@@ -2008,7 +2008,7 @@
 
         appendAdminTextDetails(panel, 'admin-runtime-bots', 'Runtime Bots', 'Live Telegram and webhook health for every configured bot.', data.runtime_bots || [], item => {
             const username = item.username ? `@${item.username}` : 'not started';
-            const health = item.active === false ? 'inactive' : (item.telegram_health || (item.running ? 'active' : 'inactive'));
+            const health = (item.telegram_health || 'unknown').replace(/_/g, ' ');
             const slot = item.slot_name || (item.slot_id !== null && item.slot_id !== undefined ? `slot ${item.slot_id}` : 'slot -');
             let detail = `#${item.index} ${username}: ${health}, ${slot}, Telegram id ${item.telegram_bot_id || '-'}, app ${item.running ? 'running' : 'stopped'}`;
             if (item.webhook_pending !== null && item.webhook_pending !== undefined) {

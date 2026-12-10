@@ -173,6 +173,7 @@ def _detected_memory_limit_mb(default: int = 512) -> int:
 _bot_applications = []
 _webhook_secret_tokens: List[Optional[str]] = []
 _bot_slots: Dict[int, BotSlot] = {}
+_startup_health_by_slot: dict[int, tuple[str, str]] = {}
 _bot_startup_issues: Dict[int, List[Dict[str, object]]] = {}
 _channel_monitor_bot_index: Optional[int] = 0
 _core_runtime_initialized = False
@@ -1161,6 +1162,11 @@ def _record_bot_startup_issue(
     admin_id: Any = None,
     error_type: str | None = None,
 ) -> None:
+    if stage in {"startup", "startup_config"} and bot_index < len(Config.BOT_TOKENS):
+        credential = Config.BOT_TOKENS[bot_index]
+        if credential:
+            health = "invalid_credential" if stage == "startup_config" else _classify_bot_health_error(error)[0]
+            _startup_health_by_slot[bot_index] = (build_token_hash(credential), health)
     issue = {
         "stage": str(stage or "startup"),
         "error": redact_sensitive_text(error)[:300],
@@ -1190,6 +1196,7 @@ def _record_bot_startup_issue(
 
 def _clear_bot_startup_issues(bot_index: int) -> None:
     """Clear stale setup warnings after a slot has recovered successfully."""
+    _startup_health_by_slot.pop(bot_index, None)
     if _bot_startup_issues.pop(bot_index, None) is not None:
         _invalidate_admin_status_cache()
         invalidate_bot_health_cache()
@@ -1241,6 +1248,7 @@ def clear_bot_runtime_state() -> None:
     _webhook_secret_tokens.clear()
     _webhook_secret_history.clear()
     _bot_slots.clear()
+    _startup_health_by_slot.clear()
     _bot_startup_issues.clear()
     _webhook_processing_semaphores.clear()
     _bot_applications_by_registry_id.clear()
@@ -1784,7 +1792,13 @@ def _runtime_bot_snapshots() -> List[Dict[str, object]]:
         bot = getattr(bot_app, "bot", None) if bot_app is not None else None
         slot = _bot_slots.get(idx)
         bot_data = getattr(bot_app, "bot_data", {}) if bot_app is not None else {}
+        configured = Config.BOT_TOKENS[idx] if idx < len(Config.BOT_TOKENS) else ""
+        bot_id, separator, _ = (configured or "").partition(":")
+        failure = _startup_health_by_slot.get(idx)
         snapshots.append({
+            "configured_telegram_id": bot_id if separator and bot_id.isascii() and bot_id.isdecimal() else None,
+            "configured": bool(configured),
+            "startup_health": failure[1] if configured and failure and failure[0] == build_token_hash(configured) else None,
             "index": idx,
             "running": bool(getattr(bot_app, "running", False)) if bot_app is not None else False,
             "username": getattr(bot, "username", None),
@@ -1809,26 +1823,21 @@ def _runtime_bot_snapshots() -> List[Dict[str, object]]:
     return snapshots
 
 
+# Operator-confirmed Telegram IDs. Usernames are historical display labels.
+_CONFIRMED_TELEGRAM_REMOVALS = {
+    "8900260655": "tombudbot",
+    "9226196602": "tomflowerbot",
+    "8582122340": "vermontdispensarybot",
+}
+
+
 def _classify_bot_health_error(exc: Exception) -> tuple[str, str]:
-    message = str(exc or "").strip()
-    lowered = message.lower()
-    exc_name = exc.__class__.__name__
-    if any(
-        marker in lowered
-        for marker in (
-            "invalid token",
-            "unauthorized",
-            "not found",
-            "deactivated",
-            "bot was blocked",
-        )
-    ):
-        return "deleted_or_invalid", message or exc_name
-    if exc_name.lower() in {"invalidtoken", "unauthorized"}:
-        return "deleted_or_invalid", message or exc_name
-    if exc_name.lower() in {"networkerror", "timedout", "timeouterror"}:
-        return "telegram_unreachable", message or exc_name
-    return "telegram_error", message or exc_name
+    name = type(exc).__name__.lower()
+    if name in {"invalidtoken", "unauthorized"}:
+        return "invalid_credential", "Telegram rejected the configured credential"
+    if name in {"networkerror", "timedout", "timeouterror"}:
+        return "telegram_unreachable", "Telegram probe unavailable"
+    return "telegram_error", "Telegram probe inconclusive"
 
 
 async def _probe_runtime_bot_health(idx: int, base: Dict[str, object]) -> Dict[str, object]:
@@ -1850,7 +1859,15 @@ async def _probe_runtime_bot_health(idx: int, base: Dict[str, object]) -> Dict[s
         "online": False,
         "operational": False,
     })
+    configured_id = snapshot.get("configured_telegram_id")
+    removed_name = _CONFIRMED_TELEGRAM_REMOVALS.get(configured_id)
     if bot is None:
+        if removed_name:
+            snapshot.update(telegram_health="confirmed_removed", username=removed_name, telegram_bot_id=int(configured_id))
+        else:
+            snapshot["telegram_health"] = snapshot.get("startup_health") or (
+                "not_loaded" if snapshot.get("configured") else "not_configured"
+            )
         return snapshot
 
     registry_bot_id = str(snapshot.get("registry_bot_id") or "")
@@ -1875,6 +1892,9 @@ async def _probe_runtime_bot_health(idx: int, base: Dict[str, object]) -> Dict[s
         )
         username = getattr(me, "username", None)
         telegram_bot_id = getattr(me, "id", None)
+        if configured_id and str(telegram_bot_id) != configured_id:
+            snapshot.update(telegram_health="config_mismatch", telegram_error="Unexpected Telegram bot identity")
+            return snapshot
         if username:
             snapshot["username"] = username
         if telegram_bot_id:
@@ -1915,6 +1935,8 @@ async def _probe_runtime_bot_health(idx: int, base: Dict[str, object]) -> Dict[s
         })
     except Exception as exc:
         health, reason = _classify_bot_health_error(exc)
+        if removed_name:
+            health, reason = "confirmed_removed", "Operator confirmed Telegram removal"
         snapshot.update({
             "telegram_health": health,
             "telegram_ok": False,
@@ -1961,7 +1983,7 @@ async def _runtime_bot_health_snapshots(*, force: bool = False) -> List[Dict[str
 async def get_active_runtime_bot_entries(*, force_health: bool = False) -> List[Dict[str, object]]:
     """Return configured runtime bots except ones Telegram confirms are unusable."""
     snapshots = await _runtime_bot_health_snapshots(force=force_health)
-    excluded_health = {"deleted_or_invalid", "not_loaded", "app_stopped", "config_mismatch"}
+    excluded_health = {"invalid_credential", "confirmed_removed", "not_loaded", "app_stopped", "config_mismatch"}
     entries: List[Dict[str, object]] = []
     seen: set[str] = set()
     for snapshot in snapshots:
@@ -2039,7 +2061,8 @@ async def _download_telegram_media_to_drive(tg_file: Any, destination: Path) -> 
 def _bot_health_summary(snapshots: List[Dict[str, object]]) -> Dict[str, int]:
     active = sum(1 for item in snapshots if _is_bot_active(item))
     online = sum(1 for item in snapshots if _is_bot_online(item))
-    inactive = sum(1 for item in snapshots if not _is_bot_active(item))
+    unknown = sum(item.get("telegram_health") in {"telegram_error", "telegram_unreachable"} for item in snapshots)
+    inactive = len(snapshots) - active - unknown
     degraded = sum(1 for item in snapshots if _is_bot_active(item) and not _is_bot_online(item))
     unhealthy = sum(
         1
@@ -2051,6 +2074,7 @@ def _bot_health_summary(snapshots: List[Dict[str, object]]) -> Dict[str, int]:
     return {
         "active": active,
         "inactive": inactive,
+        "unknown": unknown,
         "degraded": degraded,
         "online": online,
         "down": inactive,
@@ -6077,6 +6101,22 @@ def _newest_lastmod(products: list[dict], fallback: str, *, category: str = "", 
     return max(dates) if dates else fallback
 
 
+def _taxonomy_product_dates(products: list[dict], fallback: str):
+    category_dates: dict[str, str] = {}
+    subcategory_dates: dict[tuple[str, str], str] = {}
+    for product in products:
+        category = str(product.get("category") or "").strip()
+        if not category:
+            continue
+        date = _product_lastmod(product, fallback)
+        category_dates[category] = max(date, category_dates.get(category, ""))
+        subcategory = str(product.get("subcategory") or "").strip()
+        if subcategory:
+            key = (category, subcategory)
+            subcategory_dates[key] = max(date, subcategory_dates.get(key, ""))
+    return category_dates, subcategory_dates
+
+
 def _static_seo_lastmod(fallback: str) -> str:
     candidates = [
         Path(__file__).parent / "configs" / "seo_terms.json",
@@ -7533,20 +7573,7 @@ async def serve_sitemap_xml(request: Request):
     static_seo_lastmod = _static_seo_lastmod(today)
     mapping_lastmod, mapping_by_category, mapping_by_taxonomy = await _seo_mapping_freshness(today)
     home_lastmod = max(newest_product_lastmod, static_seo_lastmod, mapping_lastmod)
-    active_categories = {
-        str(product.get("category") or "").strip()
-        for product in products
-        if str(product.get("category") or "").strip()
-    }
-    active_subcategories = {
-        (
-            str(product.get("category") or "").strip(),
-            str(product.get("subcategory") or "").strip(),
-        )
-        for product in products
-        if str(product.get("category") or "").strip()
-        and str(product.get("subcategory") or "").strip()
-    }
+    category_dates, subcategory_dates = _taxonomy_product_dates(products, static_seo_lastmod)
 
     urls = []
     for language in SUPPORTED_LANGUAGES:
@@ -7558,11 +7585,11 @@ async def serve_sitemap_xml(request: Request):
             f"  </url>"
         )
     for category in get_all_categories():
-        if category not in active_categories:
+        if category not in category_dates:
             continue
         category_key, _ = _seo_taxonomy_key(category)
         category_lastmod = max(
-            _newest_lastmod(products, static_seo_lastmod, category=category),
+            category_dates[category],
             mapping_by_category.get(category_key, static_seo_lastmod),
         )
         category_path = _canonical_category_path(category)
@@ -7575,16 +7602,11 @@ async def serve_sitemap_xml(request: Request):
                 f"  </url>"
             )
         for subcategory in get_subcategories(category):
-            if (category, subcategory) not in active_subcategories:
+            if (category, subcategory) not in subcategory_dates:
                 continue
             taxonomy_key = _seo_taxonomy_key(category, subcategory)
             subcategory_lastmod = max(
-                _newest_lastmod(
-                    products,
-                    static_seo_lastmod,
-                    category=category,
-                    subcategory=subcategory,
-                ),
+                subcategory_dates[category, subcategory],
                 mapping_by_taxonomy.get(taxonomy_key, static_seo_lastmod),
             )
             subcategory_path = _canonical_subcategory_path(category, subcategory)
@@ -7687,27 +7709,14 @@ async def _crawlable_page_snapshot(limit: int = 50, offset: int = 0) -> Dict[str
 
     append_localized("/", "home", "Homepage", home_lastmod)
 
-    active_categories = {
-        str(product.get("category") or "").strip()
-        for product in products
-        if str(product.get("category") or "").strip()
-    }
-    active_subcategories = {
-        (
-            str(product.get("category") or "").strip(),
-            str(product.get("subcategory") or "").strip(),
-        )
-        for product in products
-        if str(product.get("category") or "").strip()
-        and str(product.get("subcategory") or "").strip()
-    }
+    category_dates, subcategory_dates = _taxonomy_product_dates(products, static_seo_lastmod)
 
     for category in get_all_categories():
-        if category not in active_categories:
+        if category not in category_dates:
             continue
         category_key, _ = _seo_taxonomy_key(category)
         category_lastmod = max(
-            _newest_lastmod(products, static_seo_lastmod, category=category),
+            category_dates[category],
             mapping_by_category.get(category_key, static_seo_lastmod),
         )
         append_localized(
@@ -7717,16 +7726,11 @@ async def _crawlable_page_snapshot(limit: int = 50, offset: int = 0) -> Dict[str
             category_lastmod,
         )
         for subcategory in get_subcategories(category):
-            if (category, subcategory) not in active_subcategories:
+            if (category, subcategory) not in subcategory_dates:
                 continue
             taxonomy_key = _seo_taxonomy_key(category, subcategory)
             subcategory_lastmod = max(
-                _newest_lastmod(
-                    products,
-                    static_seo_lastmod,
-                    category=category,
-                    subcategory=subcategory,
-                ),
+                subcategory_dates[category, subcategory],
                 mapping_by_taxonomy.get(taxonomy_key, static_seo_lastmod),
             )
             append_localized(
@@ -7762,6 +7766,25 @@ async def _crawlable_page_snapshot(limit: int = 50, offset: int = 0) -> Dict[str
         "offset": offset,
         "next_offset": next_offset,
         "pages": pages[offset:offset + limit],
+    }
+
+
+def _recent_product_card(product: dict, language: str) -> dict:
+    media_info = _collect_media_info(product)
+    preview_media = _product_card_preview_media(product, absolute=True)
+    return {
+        "id": _product_public_id(product) or product.get("id") or product.get("product_id"),
+        "title": _caption_parts(product.get("caption") or "")[0],
+        "url": _localized_path(_canonical_product_path(_product_seo_id(product), product.get("caption") or ""), language),
+        "category": get_category_display_name(product.get("category"), language) if product.get("category") else "",
+        "subcategory": get_subcategory_display_name(product.get("subcategory"), language) if product.get("subcategory") else "",
+        "image_url": _product_primary_image_url(product, absolute=True),
+        "media_url": preview_media.get("url") or "",
+        "media_type": preview_media.get("type") or "",
+        "media_count": len(media_info),
+        "media_info": media_info,
+        "stock_status": str(product.get("stock_status") or "active").lower(),
+        "is_available": str(product.get("stock_status") or "active").lower() == "active",
     }
 
 
@@ -7806,23 +7829,9 @@ async def _build_storefront_index_context(
     ]
     public_catalog_bot_url = _public_catalog_bot_url()
     ctx["seo_recent_products"] = [
-        {
-            "id": _product_public_id(product) or product.get("id") or product.get("product_id"),
-            "title": _caption_parts(product.get("caption") or "")[0],
-            "url": _localized_path(_canonical_product_path(_product_seo_id(product), product.get("caption") or ""), language),
-            "category": get_category_display_name(product.get("category"), language) if product.get("category") else "",
-            "subcategory": get_subcategory_display_name(product.get("subcategory"), language) if product.get("subcategory") else "",
-            "image_url": _product_primary_image_url(product, absolute=True),
-            "media_url": preview_media.get("url") or "",
-            "media_type": preview_media.get("type") or "",
-            "media_count": len(media_info),
-            "media_info": media_info,
-            "stock_status": str(product.get("stock_status") or "active").lower(),
-            "is_available": str(product.get("stock_status") or "active").lower() == "active",
-        }
+        _recent_product_card(product, language)
         for product in recent_products
-        if (media_info := _collect_media_info(product)) and (product.get("id") or product.get("product_id"))
-        for preview_media in [_product_card_preview_media(product, absolute=True)]
+        if _product_seo_id(product) is not None
     ]
     ctx.update(await _public_order_context(telegram_bot_url=public_catalog_bot_url))
     if include_seo_links:
@@ -11224,11 +11233,11 @@ async def _build_setup_check() -> Dict[str, Any]:
     ]
     invalid_bots = [
         bot for bot in runtime_bot_health
-        if bot.get("telegram_health") == "deleted_or_invalid"
+        if bot.get("telegram_health") == "invalid_credential"
     ]
     if invalid_bots:
         warnings.append(
-            "One or more configured bots look deleted, revoked, or invalid in Telegram. Replace the matching token and redeploy/reinit."
+            "One or more configured bots have invalid or revoked credentials."
         )
     elif bad_bots:
         warnings.append("One or more bots have webhook/Telegram health warnings. Check admin monitor bot details.")
