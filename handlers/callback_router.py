@@ -1330,7 +1330,7 @@ async def _handle_confirm_prunebots(update, context, query, user_id, parts):
                 f"✅ **Pruning Complete**\n\n"
                 f"Deleted:\n"
                 f"• Users: {stats['users']}\n"
-                f"• Products: {stats['products']}\n"
+                f"• Catalog products deleted: {stats['products']}\n"
                 f"• Pending Notifications: {stats['notifications']}\n"
                 f"• Custom Messages: {stats['custom_messages']}\n\n"
                 f"Remaining active bots ({len(active_bots)}):\n"

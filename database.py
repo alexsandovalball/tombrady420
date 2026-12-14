@@ -4471,14 +4471,14 @@ class Database:
     
     async def prune_inactive_bot_users(self, active_bot_usernames: List[str], dry_run: bool = True) -> Dict[str, int]:
         """
-        Prune users and products associated with inactive/deleted bots.
+        Prune inactive bot-user records and their queued messages.
         
         Args:
             active_bot_usernames: List of currently active bot usernames
             dry_run: If True, only report what would be deleted without actually deleting
             
         Returns:
-            Dictionary with counts of users, products, notifications, and messages that were (or would be) deleted
+            Deletion counts. The legacy products count is always zero.
         """
         stats = {
             'users': 0,
@@ -4513,9 +4513,6 @@ class Database:
                     row = await cursor.fetchone()
                     stats['custom_messages'] = row[0] if row else 0
             
-            # Count products
-            inactive_products = await self.get_products_with_inactive_bots(active_bot_usernames)
-            stats['products'] = len(inactive_products)
             stats['users'] = len(user_ids)
             
             logger.info(f"[DRY RUN] Would delete: {stats['users']} users, {stats['products']} products, "
@@ -4536,24 +4533,6 @@ class Database:
                 for bot_username in inactive_bot_usernames:
                     cursor = await db.execute("DELETE FROM bot_users WHERE LOWER(bot_username) = LOWER(?)", (bot_username,))
                     stats['users'] += cursor.rowcount
-                
-                # Delete products from inactive bots
-                normalized_active = [self.normalize_bot_username(name) for name in active_bot_usernames]
-                if normalized_active:
-                    placeholders = ','.join('?' * len(normalized_active))
-                    cursor = await db.execute(f"""
-                        DELETE FROM products 
-                        WHERE bot_username IS NOT NULL 
-                        AND bot_username != ''
-                        AND LOWER(bot_username) NOT IN ({placeholders})
-                    """, normalized_active)
-                    stats['products'] = cursor.rowcount
-                else:
-                    cursor = await db.execute("""
-                        DELETE FROM products 
-                        WHERE bot_username IS NOT NULL AND bot_username != ''
-                    """)
-                    stats['products'] = cursor.rowcount
                 
                 await db.commit()
                 
