@@ -543,13 +543,13 @@ async def seostatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ An error occurred while loading SEO status.")
 
 
-async def build_users_bot_selection_menu():
+async def build_users_bot_selection_menu(handling_bot=None):
     """
     Build bot selection menu for user management.
     Returns tuple of (keyboard, message_text, message_text_no_md, has_bots, bot_list)
     where bot_list is a list of (bot_username, count) tuples for single-bot auto-selection
     """
-    active_bots, active_bot_list, untracked_count = await _get_active_bot_user_counts()
+    active_bots, active_bot_list, untracked_count = await _get_active_bot_user_counts(handling_bot)
 
     if not active_bots:
         return None, None, None, False, []
@@ -570,6 +570,8 @@ async def build_users_bot_selection_menu():
         bot_username = entry["username"]
         count = entry["count"]
         display_text = f"✅ @{bot_username} ({count} users)"
+        if entry.get("probe_inconclusive"):
+            display_text += " · handling update, webhook unverified"
         keyboard_buttons.append([
             InlineKeyboardButton(display_text, callback_data=f"viewusers|{bot_username}|1")
         ])
@@ -591,7 +593,7 @@ async def build_users_bot_selection_menu():
     
     message = f"📊 **User Management by Bot Instance**\n\n"
     message += f"Total Users: {total_users}\n"
-    message += f"Online Bot Instances: {active_bots_count}\n"
+    message += f"Responding Bot Instances: {active_bots_count}\n"
     
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
@@ -602,7 +604,7 @@ async def build_users_bot_selection_menu():
     # Non-markdown version
     message_no_md = f"📊 User Management by Bot Instance\n\n"
     message_no_md += f"Total Users: {total_users}\n"
-    message_no_md += f"Online Bot Instances: {active_bots_count}\n"
+    message_no_md += f"Responding Bot Instances: {active_bots_count}\n"
     
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
@@ -613,18 +615,18 @@ async def build_users_bot_selection_menu():
     return keyboard, message, message_no_md, True, all_bots
 
 
-async def _get_active_bot_user_counts():
+async def _get_active_bot_user_counts(handling_bot=None):
     """Return current runtime bots and their user counts.
 
     Runtime bot applications are the source of truth here. The database may
     contain historical users and identity records from switched/deleted bots,
     but those must not make old bots reappear in admin menus.
     """
-    from webhook_server import get_active_runtime_bot_entries
+    from webhook_server import get_user_menu_bot_entries
 
     # Runtime health snapshots have a short TTL; forcing Telegram API probes for
     # every admin menu tap made this path needlessly slow.
-    active_bot_entries = await get_active_runtime_bot_entries()
+    active_bot_entries = await get_user_menu_bot_entries(handling_bot)
 
     active_bots = [entry["username"] for entry in active_bot_entries]
     logger.info(
@@ -647,9 +649,9 @@ async def _get_active_bot_user_counts():
     return active_bots, active_bot_list, untracked_count
 
 
-async def build_botusers_selection_menu(notice: str = ""):
+async def build_botusers_selection_menu(notice: str = "", *, handling_bot=None):
     """Build the /botusers runtime-slot ordered bot selection menu."""
-    active_bots, active_bot_list, untracked_count = await _get_active_bot_user_counts()
+    active_bots, active_bot_list, untracked_count = await _get_active_bot_user_counts(handling_bot)
     if not active_bots:
         return None, None, None, False
 
@@ -658,6 +660,8 @@ async def build_botusers_selection_menu(notice: str = ""):
         bot_username = entry["username"]
         count = entry["count"]
         display_text = f"Bot {entry['index']}: @{bot_username} ({count} users)"
+        if entry.get("probe_inconclusive"):
+            display_text += " · handling update, webhook unverified"
         keyboard_buttons.append([
             InlineKeyboardButton(display_text, callback_data=f"viewbotusers|{bot_username}|1")
         ])
@@ -674,11 +678,11 @@ async def build_botusers_selection_menu(notice: str = ""):
 
     message = "📊 **Bot Users by Instance**\n\n"
     message += f"Total Users: {total_users}\n"
-    message += f"Online Bot Instances: {active_bots_count}\n"
+    message += f"Responding Bot Instances: {active_bots_count}\n"
 
     message_no_md = "📊 Bot Users by Instance\n\n"
     message_no_md += f"Total Users: {total_users}\n"
-    message_no_md += f"Online Bot Instances: {active_bots_count}\n"
+    message_no_md += f"Responding Bot Instances: {active_bots_count}\n"
 
     if active_bots_with_users_count < active_bots_count:
         bots_without_users = active_bots_count - active_bots_with_users_count
@@ -732,7 +736,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /users command - view bot users grouped by bot instance with notification controls (admin only)."""
     try:
         # Build bot selection menu
-        keyboard, message, message_no_md, has_bots, bot_list = await build_users_bot_selection_menu()
+        keyboard, message, message_no_md, has_bots, bot_list = await build_users_bot_selection_menu(context.bot)
         
         if not has_bots:
             try:
@@ -1865,7 +1869,7 @@ async def clearcache_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def botusers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /botusers command - view users grouped by bot username (admin only)."""
     try:
-        keyboard, message, message_no_md, has_bots = await build_botusers_selection_menu()
+        keyboard, message, message_no_md, has_bots = await build_botusers_selection_menu(handling_bot=context.bot)
 
         if not has_bots:
             try:

@@ -2004,6 +2004,34 @@ async def get_active_runtime_bot_entries(*, force_health: bool = False) -> List[
     return entries
 
 
+async def get_user_menu_bot_entries(handling_bot):
+    """Include the authenticated command recipient when its health probe is inconclusive."""
+    entries = []
+    for row in await _runtime_bot_health_snapshots():
+        idx = row["index"]
+        identity = str(row.get("configured_telegram_id") or "")
+        if not identity or identity in _CONFIRMED_TELEGRAM_REMOVALS or not row.get("token_config_match"):
+            continue
+        if str(row.get("telegram_bot_id")) != identity or not row.get("running") or not row.get("username"):
+            continue
+        apps = _bot_applications or getattr(app.state, "bot_apps", [])
+        slot = _bot_slots.get(idx)
+        if not (0 <= idx < len(apps) and idx < len(Config.BOT_TOKENS) and slot
+                and slot.token_hash == build_token_hash(Config.BOT_TOKENS[idx])
+                and str(getattr(getattr(apps[idx], "bot", None), "id", "")) == identity):
+            continue
+        health = row.get("telegram_health")
+        online = _is_bot_online(row)
+        if not online:
+            if health not in {"telegram_error", "telegram_unreachable", "webhook_missing", "webhook_mismatch"}:
+                continue
+            if handling_bot is None or apps[idx].bot is not handling_bot:
+                continue
+        entries.append({"index": idx, "username": row["username"], "telegram_health": health,
+                        "probe_inconclusive": not online})
+    return entries
+
+
 def _is_bot_online(snapshot: Dict[str, object]) -> bool:
     return (
         bool(snapshot.get("running"))

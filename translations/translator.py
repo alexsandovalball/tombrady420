@@ -2,6 +2,9 @@
 Translation service using deep-translator library for multi-language support.
 Provides automatic translation of bot messages based on user language preferences.
 """
+import html
+import os
+import httpx
 import logging
 import asyncio
 import concurrent.futures
@@ -114,6 +117,23 @@ class BoundedCache:
         self._bytes = 0
 
 
+def _cloud_translate(text, source, target, key):
+    if not key:
+        raise RuntimeError("Cloud Translation API key missing")
+    response = httpx.post(
+        "https://translation.googleapis.com/language/translate/v2",
+        headers={"X-Goog-Api-Key": key},
+        json={"q": text, "source": source, "target": target, "format": "text"},
+        timeout=10.0, follow_redirects=False,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Cloud Translation unavailable (HTTP {response.status_code})")
+    result = response.json()["data"]["translations"][0]["translatedText"]
+    if not isinstance(result, str) or not result.strip():
+        raise ValueError("Empty Cloud Translation response")
+    return html.unescape(result)
+
+
 class TranslationService:
     """Service for translating bot messages to different languages."""
     
@@ -178,6 +198,8 @@ class TranslationService:
             delay = self._next_request_at - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
+                if self._provider_cooldown_until > loop.time():
+                    return False
             self._next_request_at = loop.time() + self._min_request_interval
             return True
 
@@ -286,6 +308,9 @@ class TranslationService:
             loop = asyncio.get_running_loop()
             
             def _translate_sync():
+                if os.getenv("TRANSLATION_PROVIDER", "").strip().lower() == "google_cloud":
+                    return _cloud_translate(protected_text, normalized_source, normalized_target,
+                                            os.getenv("GOOGLE_CLOUD_TRANSLATION_API_KEY"))
                 translator = GoogleTranslator(source=normalized_source, target=normalized_target)
                 return translator.translate(protected_text)
             
@@ -296,6 +321,9 @@ class TranslationService:
             # Restore placeholders after translation
             translated = restore_placeholders(translated, placeholder_map)
             
+            if not isinstance(translated, str) or not translated.strip():
+                raise ValueError("Empty provider response")
+
             # Cache the result in memory
             self._cache.set(cache_key, translated)
             
@@ -315,7 +343,7 @@ class TranslationService:
             self._failure_backoff[cache_key] = loop.time() + self._provider_backoff_seconds
             while len(self._failure_backoff) > 2048:
                 self._failure_backoff.popitem(last=False)
-            if self._is_provider_throttling_error(e):
+            if self._is_provider_throttling_error(e) or os.getenv("TRANSLATION_PROVIDER", "").strip().lower() == "google_cloud":
                 self._provider_throttle_failures += 1
                 cooldown_seconds = min(
                     self._provider_cooldown_max_seconds,
@@ -329,7 +357,7 @@ class TranslationService:
                 )
                 if loop.time() >= self._provider_cooldown_log_at:
                     logger.warning(
-                        "Translation provider cooldown active for %.0fs after throttling (streak=%d)",
+                        "Translation provider cooldown active for %.0fs after provider failure (streak=%d)",
                         cooldown_seconds,
                         self._provider_throttle_failures,
                     )
@@ -339,7 +367,7 @@ class TranslationService:
                 normalized_source,
                 normalized_target,
                 self._provider_backoff_seconds,
-                e,
+                type(e).__name__,
             )
             return text  # Return original text if translation fails
     

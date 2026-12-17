@@ -1038,7 +1038,7 @@ async def _handle_viewusers(update, context, query, user_id, parts):
 @admin_required
 async def _handle_users_back_to_bots(update, context, query, user_id, parts):
     await query.answer()
-    keyboard, message, message_no_md, has_bots, bot_list = await build_users_bot_selection_menu()
+    keyboard, message, message_no_md, has_bots, bot_list = await build_users_bot_selection_menu(context.bot)
     if not has_bots:
         await safe_edit_message_text(
             context.bot,
@@ -1150,7 +1150,7 @@ async def _handle_viewbotusers(update, context, query, user_id, parts):
 @admin_required
 async def _handle_backto_botlist(update, context, query, user_id, parts):
     await query.answer()
-    keyboard, message, message_no_md, has_bots = await build_botusers_selection_menu()
+    keyboard, message, message_no_md, has_bots = await build_botusers_selection_menu(handling_bot=context.bot)
     if not has_bots:
         await safe_edit_message_text(
             context.bot,
@@ -1282,6 +1282,7 @@ async def _handle_confirm_deleteallbot(update, context, query, user_id, parts):
         await query.answer(f"✅ Deleted {deleted_count} users", show_alert=True)
         logger.info(f"Admin {user_id} deleted {deleted_count} users from bot {bot_username}")
         keyboard, message, message_no_md, has_bots = await build_botusers_selection_menu(
+            handling_bot=context.bot,
             notice=f"✅ Deleted {deleted_count} users successfully."
         )
         if not has_bots:
