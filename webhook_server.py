@@ -206,7 +206,6 @@ _SEO_AUTO_LEARN_STARTUP_DELAY_SECONDS = _bounded_int_env(
 )
 _SEO_TRANSLATION_WARMUP_STARTUP_SECONDS = 240
 _SEO_TRANSLATION_WARMUP_INTERVAL_SECONDS = 300
-_SEO_TRANSLATION_WARMUP_BATCH_SIZE = 1
 _SEO_TRANSLATION_CACHE_CLEANUP_INTERVAL_SECONDS = 86400
 _SEO_ROBOTS_CACHE_SECONDS = _bounded_int_env("SEO_ROBOTS_CACHE_SECONDS", 3600, 60, 86400)
 _SEO_SITEMAP_CACHE_SECONDS = _bounded_int_env("SEO_SITEMAP_CACHE_SECONDS", 300, 60, 3600)
@@ -4073,6 +4072,8 @@ async def _inspect_search_console_health_once(
                 "coverage": item.get("coverage_state"),
                 "fetch": fetch_state,
                 "canonical_mismatch": mismatch,
+                "declared_canonical": user_canonical,
+                "google_canonical": google_canonical,
                 "error": item.get("error"),
             })
 
@@ -4646,63 +4647,42 @@ async def _seo_trends_loop():
 
 
 async def _seo_translation_warmup_once() -> int:
-    """Warm one product/language pair without starving live bot translations."""
-    raw_offset = await _catalog_db.get_bot_setting("seo_translation_warmup_offset")
-    try:
-        offset = max(0, int(raw_offset or 0))
-    except (TypeError, ValueError):
-        offset = 0
-    products = await _catalog_db.get_all_products_excluding_categories(
+    """Visit one missing caption/language pair and count durable cache coverage."""
+    cursor_key = "seo_caption_retry_cursor"
+    candidate = await _catalog_db.next_missing_caption(
+        [language for language in SUPPORTED_LANGUAGES if language != "en"],
         EXCLUDED_FROM_ALL_PRODUCTS,
-        limit=_SEO_TRANSLATION_WARMUP_BATCH_SIZE,
-        offset=offset,
+        await _catalog_db.get_bot_setting(cursor_key),
     )
-    if not products and offset:
-        offset = 0
-        products = await _catalog_db.get_all_products_excluding_categories(
-            EXCLUDED_FROM_ALL_PRODUCTS,
-            limit=_SEO_TRANSLATION_WARMUP_BATCH_SIZE,
-            offset=0,
+    if candidate is None:
+        return 0
+    product_id, caption, language = candidate
+    # Move past a deferred pair; the next wrap will revisit any still missing.
+    await _catalog_db.set_bot_setting(cursor_key, f"{product_id}:{language}")
+    if not caption.strip():
+        return 0
+
+    await translation_service.translate(caption, language, source_lang="en")
+    coverage = await _catalog_db.get_cached_translation_coverage(
+        [caption], source_lang="en", target_languages=[language],
+    )
+    if language in coverage.get(caption, set()):
+        return 1
+
+    # A successful provider result may have survived only in memory when its
+    # database write failed. Retry that verified value, never the English
+    # fallback returned by translate() after a provider failure.
+    cached = await translation_service.get_cached_translation(caption, language, source_lang="en")
+    if cached:
+        await _catalog_db.cache_translation(caption, "en", language, cached)
+        coverage = await _catalog_db.get_cached_translation_coverage(
+            [caption], source_lang="en", target_languages=[language],
         )
-    if not products:
-        return 0
+        if language in coverage.get(caption, set()):
+            return 1
 
-    target_languages = [language for language in SUPPORTED_LANGUAGES if language != "en"]
-    if not target_languages:
-        return 0
-    raw_language_index = await _catalog_db.get_bot_setting("seo_translation_warmup_language_index")
-    try:
-        language_index = max(0, int(raw_language_index or 0)) % len(target_languages)
-    except (TypeError, ValueError):
-        language_index = 0
-    language = target_languages[language_index]
-    caption = str(products[0].get("caption") or "").strip()
-    translation_ready = not caption
-    if caption:
-        await translation_service.translate(caption, language, source_lang="en")
-        cached = await translation_service.get_cached_translation(caption, language, source_lang="en")
-        if not cached:
-            logger.info(
-                "[seo_translation] deferred product_id=%s language=%s reason=provider_unavailable",
-                products[0].get("id") or products[0].get("product_id"),
-                language,
-            )
-            # Leave both cursors untouched so this product/language is retried
-            # after provider recovery instead of being skipped for a full pass.
-            return 0
-        translation_ready = True
-
-    next_language_index = (language_index + 1) % len(target_languages)
-    next_offset = offset + len(products) if next_language_index == 0 else offset
-    await _catalog_db.set_bot_setting(
-        "seo_translation_warmup_language_index",
-        str(next_language_index),
-    )
-    await _catalog_db.set_bot_setting(
-        "seo_translation_warmup_offset",
-        str(next_offset),
-    )
-    return len(products) if translation_ready else 0
+    logger.info("[seo_translation] deferred product_id=%s language=%s reason=not_persisted", product_id, language)
+    return 0
 
 
 async def _seo_translation_warmup_loop():
@@ -4731,10 +4711,7 @@ async def _seo_translation_warmup_loop():
                     warmed = await _seo_translation_warmup_once()
                 logger.info("[seo_translation] warmed_products=%d", warmed)
                 if not warmed:
-                    retry_after = max(
-                        translation_service.provider_cooldown_remaining(),
-                        translation_service.failure_backoff_remaining(),
-                    )
+                    retry_after = translation_service.provider_cooldown_remaining()
                     if retry_after > sleep_for:
                         sleep_for = retry_after
                 now = _time.monotonic()
@@ -7363,6 +7340,18 @@ def _seo_store_and_respond(
     )
 
 
+def _safe_jsonld_for_html(value: Any) -> str:
+    """Validate JSON-LD and escape it for an HTML script data context."""
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+        if not isinstance(parsed, (dict, list)):
+            return "{}"
+        serialized = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return "{}"
+    return serialized.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+
+
 def _render_seo_template(
     request: Request,
     template_name: str,
@@ -7376,6 +7365,8 @@ def _render_seo_template(
         return cached
     ctx = dict(context)
     ctx["request"] = request
+    if "seo_schema" in ctx:
+        ctx["seo_schema"] = _safe_jsonld_for_html(ctx["seo_schema"])
     content = templates.env.get_template(template_name).render(ctx)
     return _seo_store_and_respond(
         request,
@@ -7916,6 +7907,8 @@ def _render_uncached_template(
     """Render dynamic Mini App templates without public SEO caching."""
     ctx = dict(context)
     ctx["request"] = request
+    if "seo_schema" in ctx:
+        ctx["seo_schema"] = _safe_jsonld_for_html(ctx["seo_schema"])
     content = templates.env.get_template(template_name).render(ctx)
     return HTMLResponse(
         content,
@@ -8528,6 +8521,10 @@ async def _serve_product_page_with_slug(product_id: int, slug: str, request: Req
                 "order": order_context.get("order_fingerprint"),
                 "updated_at": product.get("updated_at") or product.get("created_at"),
                 "language": language,
+                "localized_description": localized_description_lines,
+                "canonical": ctx.get("seo_url"),
+                "robots": ctx.get("seo_robots"),
+                "alternates": ctx.get("seo_alternates"),
             },
             sort_keys=True,
             default=str,

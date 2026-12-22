@@ -2086,7 +2086,11 @@
             const status = item.error || item.coverage || item.verdict || 'unknown';
             const flags = [];
             if (item.fetch && item.fetch !== 'SUCCESSFUL') flags.push(`fetch ${item.fetch}`);
-            if (item.canonical_mismatch) flags.push('canonical mismatch');
+            if (item.canonical_mismatch) {
+                flags.push('canonical mismatch');
+                if (item.declared_canonical) flags.push('declared: ' + item.declared_canonical);
+                if (item.google_canonical) flags.push('Google: ' + item.google_canonical);
+            }
             return `${item.url || 'URL'}: ${status}${flags.length ? ` · ${flags.join(' · ')}` : ''}`;
         }, 8);
         appendAdminTextDetails(panel, 'admin-top-locations', 'Top Visitor Locations', 'Human visitors only; crawler traffic is excluded.', data.top_visitor_locations || [], item => {

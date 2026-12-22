@@ -56,7 +56,30 @@
 
     window.prepareSeoCardVideo = prepare;
 
+    // An image error is not a signal to start unbounded network retries.
+    // Show the local fallback once; opening a gallery item starts a new image
+    // request on explicit user interaction, without a timer or cache-busting.
+    function showImageFallback(image) {
+        if (!image || image.tagName !== 'IMG' || !image.dataset.fallbackSrc) return;
+        if (image.dataset.mediaFallbackApplied === '1') return;
+        image.dataset.mediaFallbackApplied = '1';
+        image.classList.add('loaded');
+        var fallback = image.dataset.fallbackSrc;
+        if (image.getAttribute('src') !== fallback) image.src = fallback;
+    }
+
+    // Error does not bubble, so capture it for both initial and dynamic images.
+    document.addEventListener('error', function (event) {
+        showImageFallback(event.target);
+    }, true);
+
     function prepareExisting() {
+        // Deferred scripts can miss early image errors before initialization.
+        document.querySelectorAll('img[data-fallback-src]').forEach(function (image) {
+            if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) {
+                showImageFallback(image);
+            }
+        });
         document.querySelectorAll('video.seo-card-video').forEach(prepare);
         document.querySelectorAll('img[loading="lazy"]').forEach(function (image) {
             var show = function () { image.classList.add('loaded'); };

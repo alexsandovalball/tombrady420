@@ -23,7 +23,8 @@ def load(path, names, scope):
 class StaffAndCaptionTests(unittest.IsolatedAsyncioTestCase):
     async def test_caption_warmup_and_provider_failure(self):
         db = SimpleNamespace(get_bot_setting=AsyncMock(return_value="0"), set_bot_setting=AsyncMock(),
-                             get_all_products_excluding_categories=AsyncMock(return_value=[dict(id=1, caption="Sample")]),
+                             next_missing_caption=AsyncMock(return_value=(1, "Sample", "es")),
+                             get_cached_translation_coverage=AsyncMock(return_value={"Sample":{"es"}}),
                              get_cached_translation=AsyncMock(return_value=None), cache_translation=AsyncMock())
         service = TranslationService(db=db)
         self.addCleanup(service._executor.shutdown)

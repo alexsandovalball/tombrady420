@@ -3305,6 +3305,38 @@ class Database:
         async with _cache_lock:
             _cache_user_language(user_id, language)
     
+    async def next_missing_caption(self, languages, excluded_categories, cursor):
+        """Return one missing exact caption/language pair, wrapping after the last ID."""
+        if not languages:
+            return None
+        try:
+            raw_id, language = (cursor or "").split(":", 1)
+            after = (int(raw_id), language)
+        except (TypeError, ValueError):
+            after = (0, "")
+        values = ", ".join("(?)" for _ in languages)
+        excluded = ", ".join("?" for _ in excluded_categories)
+        category_filter = f"AND COALESCE(p.category, '') NOT IN ({excluded})" if excluded else ""
+        query = f"""
+            WITH targets(lang) AS (VALUES {values})
+            SELECT p.id, p.caption, targets.lang FROM products AS p CROSS JOIN targets
+            WHERE (p.id, targets.lang) > (?, ?) AND trim(p.caption) != ''
+            {category_filter}
+            AND NOT EXISTS (
+                SELECT 1 FROM translation_cache AS t
+                WHERE t.source_text = p.caption AND t.source_lang = 'en'
+                  AND t.target_lang = targets.lang AND t.translated_text != ''
+            )
+            ORDER BY p.id, targets.lang LIMIT 1
+        """
+        async with self.get_connection() as db:
+            for start in (after, (0, "")) if after != (0, "") else (after,):
+                async with db.execute(query, (*languages, *start, *excluded_categories)) as rows:
+                    row = await rows.fetchone()
+                    if row:
+                        return tuple(row)
+        return None
+
     async def get_cached_translation(
         self,
         source_text: str,
@@ -3430,21 +3462,40 @@ class Database:
                 logger.error(f"Error caching translation: {e}")
     
     async def cleanup_old_translations(self, days_old: int = 90):
-        """
-        Clean up old, unused translations from the cache.
-        
-        Args:
-            days_old: Remove translations older than this many days that haven't been used
-        """
+        """Expire old single-use entries, but never translations still in the catalog."""
         async with self.get_connection() as db:
-            await db.execute("""
+            # Use a single transaction so edits can't move the protection set
+            # between the caption scan and the cache deletion.
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute("CREATE TEMP TABLE current_caption_keys (source_text TEXT PRIMARY KEY) WITHOUT ROWID")
+            async with db.execute("SELECT caption FROM products WHERE caption IS NOT NULL") as cursor:
+                while rows := await cursor.fetchmany(256):
+                    keys = set()
+                    for (caption,) in rows:
+                        if not caption.strip():
+                            continue
+                        # Telegram/Mini App use full captions, warmup historically
+                        # stripped them, and the public storefront reads line keys.
+                        keys.update((caption, caption.strip()))
+                        keys.update(line.strip() for line in caption.splitlines() if line.strip())
+                    if keys:
+                        await db.executemany(
+                            "INSERT OR IGNORE INTO current_caption_keys (source_text) VALUES (?)",
+                            ((key,) for key in keys),
+                        )
+            async with db.execute("""
                 DELETE FROM translation_cache
                 WHERE last_used < datetime('now', '-' || ? || ' days')
-                AND used_count = 1
-            """, (days_old,))
+                  AND used_count = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM current_caption_keys AS c
+                      WHERE c.source_text = translation_cache.source_text
+                  )
+            """, (days_old,)) as result:
+                deleted_count = result.rowcount
             await db.commit()
-            logger.info(f"Cleaned up translations older than {days_old} days")
-    
+            logger.info("Expired %s unused translation cache entries older than %s days", deleted_count, days_old)
+
     async def get_order_contact(self) -> str:
         """Get the order contact username from settings with caching."""
         global _order_contact_cache

@@ -48,38 +48,7 @@
     <link rel="manifest" href="/assets/manifest.json?v=20260805-football-emoji-canonical-v2">
 
     <script src="/assets/telegram-miniapp-bridge.js?v=20260717-botfather-bridge-v1"></script>
-    <script src="/assets/media-previews.js?v=20261209-poster" defer></script>
-    <script>
-        window.retryMediaElement = function (element, options) {
-            if (!element) return;
-            var settings = options || {};
-            var maxRetries = Number(settings.maxRetries || 4);
-            var delays = settings.delays || [450, 1000, 1800, 3000];
-            var originalUrl = element.dataset.mediaSrc || element.dataset.originalSrc || element.src || '';
-            if (!originalUrl) return;
-            element.dataset.originalSrc = originalUrl;
-            var attempt = Number(element.dataset.mediaRetryAttempt || '0');
-            if (attempt >= maxRetries) {
-                if (settings.finalFallback) {
-                    element.onerror = null;
-                    element.src = settings.finalFallback;
-                }
-                return;
-            }
-            element.dataset.mediaRetryAttempt = String(attempt + 1);
-            window.setTimeout(function () {
-                var retryUrl = new URL(originalUrl, window.location.origin);
-                retryUrl.searchParams.set('media_retry', Date.now().toString());
-                element.src = retryUrl.toString();
-            }, delays[Math.min(attempt, delays.length - 1)]);
-        };
-
-        window.retryProductPreview = function (image) {
-            window.retryMediaElement(image, {
-                finalFallback: '/assets/site-icon.svg?v=20260805-football-emoji-canonical-v2'
-            });
-        };
-    </script>
+    <script src="/assets/media-previews.js?v=20261222-no-retry-storm" defer></script>
     <link rel="stylesheet" href="/assets/style.css?v=20260805-admin-monitor-v2">
     <style>
         html { background: #ffffff; }
@@ -203,7 +172,7 @@
                         {% if p.media_type == 'video' and p.media_url %}
                         <video class="product-thumb seo-card-video" muted playsinline preload="metadata"{% if p.image_url %} poster="{{ p.image_url }}"{% endif %} data-src="{{ p.media_url }}#t=0.2" aria-label="{{ p.title }}"></video>
                         {% elif p.media_url %}
-                        <img class="product-thumb" src="{{ p.media_url }}" data-media-src="{{ p.media_url }}" alt="{{ p.title }}" loading="{% if loop.index <= 6 %}eager{% else %}lazy{% endif %}" fetchpriority="{% if loop.index <= 2 %}high{% else %}auto{% endif %}" decoding="async" onerror="retryProductPreview(this);">
+                        <img class="product-thumb" src="{{ p.media_url }}" data-fallback-src="/assets/site-icon.svg?v=20260805-football-emoji-canonical-v2" alt="{{ p.title }}" loading="{% if loop.index <= 6 %}eager{% else %}lazy{% endif %}" fetchpriority="{% if loop.index <= 2 %}high{% else %}auto{% endif %}" decoding="async">
                         {% else %}
                         <span class="product-thumb placeholder" aria-hidden="true"></span>
                         {% endif %}
