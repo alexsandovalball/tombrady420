@@ -6256,6 +6256,9 @@ class Database:
                 "search_console_inspection_last_property",
                 "search_console_inspection_last_error",
                 "search_console_inspection_last_details",
+                "search_console_inspection_last_requested",
+                "search_console_inspection_last_failed",
+                "search_console_inspection_history",
             ]
             runtime_placeholders = ",".join("?" * len(runtime_status_keys))
             runtime_rows = await rows(

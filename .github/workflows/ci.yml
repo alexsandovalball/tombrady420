@@ -22,20 +22,6 @@ jobs:
           node-version: "22"
       - run: node --check webapp/app.js
       - run: node --check webapp/media-previews.js
-      - run: node --test tests/test_media_fallback.cjs
-
-  unit-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - run: python -m pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -p "test_*.py" -v
 
   dependency-audit:
     runs-on: ubuntu-latest

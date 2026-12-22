@@ -83,6 +83,7 @@ from utils.google_trends import (
     fetch_trending_queries_for_supported_locales,
 )
 from utils.external_seo_signals import load_external_seo_signal_file
+from utils.seo_integrity import prepare_public_metadata, inspection_summary, add_inspection_history
 from utils.search_console import (
     describe_search_console_setup,
     fetch_search_console_data,
@@ -1201,14 +1202,6 @@ def _clear_bot_startup_issues(bot_index: int) -> None:
         invalidate_bot_health_cache()
 
 
-async def _set_runtime_setting(key: str, value: Any) -> None:
-    try:
-        await _catalog_db.set_bot_setting(key, str(value if value is not None else ""))
-        _invalidate_admin_status_cache()
-    except Exception as exc:
-        logger.debug("[runtime_status] setting_write_failed key=%s error=%s", key, exc)
-
-
 async def _set_runtime_settings(values: dict[str, Any]) -> None:
     try:
         await _catalog_db.set_bot_settings(values)
@@ -1291,72 +1284,6 @@ def get_bot_applications() -> List[Application]:
 #
 # Keyed by stable registry ID; each entry holds the prior secret and its deadline.
 _webhook_secret_history: Dict[str, tuple[str, float]] = {}
-
-
-# ---------------------------------------------------------------------------
-# Bot-config hot-reload (configs/bots.json)
-# ---------------------------------------------------------------------------
-# Operators can override the runtime-generated secret tokens by placing a
-# configs/bots.json file (git-ignored; see configs/bots.example.json).
-# The server reloads this file every 30 s so that bot replacements or
-# secret-token rotations take effect without a full container restart.
-#
-# Schema (array under "bots" key):
-#   { "bot_index": 0, "bot_username": "ExampleBot", "secret_token": "…" }
-#
-# When an entry is present for a given bot_index, its secret_token OVERRIDES
-# the runtime-generated token that was registered with Telegram at startup.
-# If the file does not exist or an entry is missing, the runtime token is used.
-
-_BOTS_CONFIG_PATH = Path(__file__).parent / "configs" / "bots.json"
-
-# Populated by _load_bots_config() and refreshed by the background loop.
-# Maps bot_index (int) → secret_token (str | None)
-_bots_config_tokens: Dict[int, Optional[str]] = {}
-_bots_config_lock = asyncio.Lock()
-
-
-def _load_bots_config() -> Dict[int, Optional[str]]:
-    """Synchronously load configs/bots.json; return mapping of bot_index → token.
-
-    Returns an empty dict if the file does not exist (fall-through to runtime tokens).
-    Errors are logged and an empty dict is returned so callers degrade gracefully.
-    """
-    if not _BOTS_CONFIG_PATH.exists():
-        return {}
-    try:
-        with _BOTS_CONFIG_PATH.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-        mapping: Dict[int, Optional[str]] = {}
-        for entry in data.get("bots", []):
-            idx = entry.get("bot_index")
-            tok = entry.get("secret_token") or None
-            if isinstance(idx, int) and tok:
-                mapping[idx] = tok
-        return mapping
-    except Exception as exc:
-        logger.error("[bots_config] Failed to load %s: %s", _BOTS_CONFIG_PATH, exc)
-        return {}
-
-
-async def _bots_config_reload_loop() -> None:
-    """Background task: reload configs/bots.json every 30 s.
-
-    File I/O is dispatched to a thread pool via asyncio.to_thread() to avoid
-    blocking the event loop during the synchronous open() call.
-    """
-    global _bots_config_tokens
-    while True:
-        await asyncio.sleep(30)
-        try:
-            new_mapping = await asyncio.to_thread(_load_bots_config)
-        except Exception as exc:
-            logger.error("[bots_config] Reload failed: %s", exc)
-            continue
-        async with _bots_config_lock:
-            _bots_config_tokens = new_mapping
-        if new_mapping:
-            logger.debug("[bots_config] Reloaded %d bot token override(s)", len(new_mapping))
 
 
 async def _get_expected_secret_token_for_registry_bot(bot_id: str) -> Optional[str]:
@@ -3982,10 +3909,10 @@ async def _inspect_search_console_health_once(
     if not (_STOREFRONT_DOMAIN and Config.SEARCH_CONSOLE_ENABLED):
         return 0
 
-    last_success = await _catalog_db.get_bot_setting("search_console_inspection_last_success_at", "")
-    if last_success:
+    last_attempt = await _catalog_db.get_bot_setting("search_console_inspection_last_attempt_at", "")
+    if last_attempt:
         try:
-            last_dt = datetime.fromisoformat(str(last_success).replace("Z", "+00:00")).replace(tzinfo=None)
+            last_dt = datetime.fromisoformat(str(last_attempt).replace("Z", "+00:00")).replace(tzinfo=None)
             if (datetime.now() - last_dt).total_seconds() < 24 * 3600:
                 return 0
         except (TypeError, ValueError):
@@ -4038,92 +3965,32 @@ async def _inspect_search_console_health_once(
         oauth_token_json=Config.SEARCH_CONSOLE_OAUTH_TOKEN_JSON,
         oauth_token_file=Config.SEARCH_CONSOLE_OAUTH_TOKEN_FILE,
     )
-    results = list(result.get("results") or [])
-    issue_rows: List[Dict[str, Any]] = []
-    canonical_mismatches = 0
-    soft_404s = 0
-    server_errors = 0
-    blocked = 0
-    indexed = 0
-    for item in results:
-        verdict = str(item.get("verdict") or "")
-        fetch_state = str(item.get("page_fetch_state") or "")
-        robots_state = str(item.get("robots_txt_state") or "")
-        indexing_state = str(item.get("indexing_state") or "")
-        google_canonical = _normalized_canonical_url(str(item.get("google_canonical") or ""))
-        user_canonical = _normalized_canonical_url(str(item.get("user_canonical") or ""))
-        mismatch = bool(google_canonical and user_canonical and google_canonical != user_canonical)
-        canonical_mismatches += int(mismatch)
-        soft_404s += int(fetch_state == "SOFT_404")
-        server_errors += int(fetch_state == "SERVER_ERROR")
-        blocked += int(robots_state == "DISALLOWED" or indexing_state.startswith("BLOCKED_"))
-        indexed += int(verdict == "PASS")
-        if (
-            verdict != "PASS"
-            or fetch_state not in {"", "SUCCESSFUL"}
-            or robots_state == "DISALLOWED"
-            or indexing_state.startswith("BLOCKED_")
-            or mismatch
-            or item.get("error")
-        ):
-            issue_rows.append({
-                "url": item.get("url"),
-                "verdict": verdict,
-                "coverage": item.get("coverage_state"),
-                "fetch": fetch_state,
-                "canonical_mismatch": mismatch,
-                "declared_canonical": user_canonical,
-                "google_canonical": google_canonical,
-                "error": item.get("error"),
-            })
-
-    status_value = str(result.get("status") or "api_error")
+    summary, issue_rows = inspection_summary(urls, result.get("results") or [])
+    status_value = summary["status"]
+    if status_value == "unavailable" and result.get("status") not in (None, "", "ok", "ok_empty"):
+        status_value = str(result["status"])
+    summary["status"] = status_value
+    history = add_inspection_history(
+        await _catalog_db.get_bot_setting("search_console_inspection_history", "[]"),
+        summary, attempted_at,
+    )
     settings: Dict[str, Any] = {
+        **{f"search_console_inspection_last_{key}": value for key, value in summary.items()},
         "search_console_inspection_last_attempt_at": attempted_at,
-        "search_console_inspection_last_status": status_value,
-        "search_console_inspection_last_inspected": len(results),
-        "search_console_inspection_last_indexed": indexed,
-        "search_console_inspection_last_issues": len(issue_rows),
-        "search_console_inspection_last_canonical_mismatches": canonical_mismatches,
-        "search_console_inspection_last_soft_404s": soft_404s,
-        "search_console_inspection_last_server_errors": server_errors,
-        "search_console_inspection_last_blocked": blocked,
         "search_console_inspection_last_property": result.get("property_url") or property_url,
         "search_console_inspection_last_error": str(result.get("error") or "")[:500],
-        "search_console_inspection_last_details": json.dumps(issue_rows[:8], ensure_ascii=False),
+        "search_console_inspection_last_details": json.dumps(issue_rows, ensure_ascii=False),
+        "search_console_inspection_history": json.dumps(history, ensure_ascii=False),
     }
-    if status_value in {"ok", "ok_empty"}:
+    if status_value == "ok" and summary["requested"]:
         settings["search_console_inspection_last_success_at"] = attempted_at
     await _set_runtime_settings(settings)
-    if issue_rows:
-        logger.warning(
-            "[search_console_inspection] inspected=%d indexed=%d issues=%d canonical_mismatches=%d soft_404=%d server_errors=%d blocked=%d",
-            len(results),
-            indexed,
-            len(issue_rows),
-            canonical_mismatches,
-            soft_404s,
-            server_errors,
-            blocked,
-        )
-        for issue in issue_rows[:8]:
-            logger.warning(
-                "[search_console_inspection_issue] url=%s verdict=%s coverage=%s fetch=%s canonical_mismatch=%s error=%s",
-                issue.get("url") or "",
-                issue.get("verdict") or "",
-                issue.get("coverage") or "",
-                issue.get("fetch") or "",
-                bool(issue.get("canonical_mismatch")),
-                str(issue.get("error") or "")[:180],
-            )
-    else:
-        logger.info(
-            "[search_console_inspection] inspected=%d indexed=%d issues=0 property=%s",
-            len(results),
-            indexed,
-            result.get("property_url") or property_url,
-        )
-    return len(issue_rows)
+    logger.info(
+        "[search_console_inspection] status=%s requested=%d inspected=%d indexed=%d issues=%d failed=%d",
+        status_value, summary["requested"], summary["inspected"], summary["indexed"],
+        summary["issues"], summary["failed"],
+    )
+    return summary["issues"]
 
 
 async def _import_search_console_signals(
@@ -5351,14 +5218,6 @@ def _canonical_subcategory_path(category: str, subcategory: str) -> str:
     return f"{_canonical_category_path(category)}/{_taxonomy_slug(subcategory)}"
 
 
-def _canonical_category_url(category: str) -> str:
-    return _absolute_storefront_url(_canonical_category_path(category))
-
-
-def _canonical_subcategory_url(category: str, subcategory: str) -> str:
-    return _absolute_storefront_url(_canonical_subcategory_path(category, subcategory))
-
-
 _SEO_OG_LOCALES = {
     "en": "en_US",
     "de": "de_DE",
@@ -5620,13 +5479,6 @@ async def _product_translation_languages(products: Iterable[dict]) -> Dict[int, 
                     available.add(language)
         result[product_id] = available
     return result
-
-
-async def _translate_seo_text(text: str, language: str) -> str:
-    language = _normalize_seo_language(language)
-    if language == "en" or not str(text or "").strip():
-        return text
-    return await translation_service.translate(str(text), language, source_lang="en")
 
 
 async def _translate_seo_lines(lines: Iterable[str], language: str) -> List[str]:
@@ -6306,66 +6158,6 @@ def _schema_datetime(value: Any, fallback: str = "") -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.isoformat(timespec="seconds")
-
-
-_VISIBLE_PRICE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?<![\w.])€\s*([0-9]+(?:[.,][0-9]{1,2})?)"), "EUR"),
-    (re.compile(r"(?<![\w.])£\s*([0-9]+(?:[.,][0-9]{1,2})?)"), "GBP"),
-    (re.compile(r"(?<![\w.])\$\s*([0-9]+(?:[.,][0-9]{1,2})?)"), "USD"),
-    (re.compile(r"(?<![\w.])([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:eur|euro|euros)\b", re.IGNORECASE), "EUR"),
-    (re.compile(r"(?<![\w.])([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:gbp|pounds?)\b", re.IGNORECASE), "GBP"),
-    (re.compile(r"(?<![\w.])([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:usd|dollars?)\b", re.IGNORECASE), "USD"),
-)
-
-
-def _extract_visible_schema_price(product: dict) -> Optional[tuple[str, str]]:
-    """Extract a schema-safe price only when a currency price is visible."""
-    for field_name in ("price", "amount"):
-        raw_value = product.get(field_name)
-        if raw_value in (None, ""):
-            continue
-        currency = str(product.get("currency") or product.get("price_currency") or "").upper()
-        if currency in {"EUR", "GBP", "USD"}:
-            try:
-                return (f"{float(str(raw_value).replace(',', '.')):.2f}", currency)
-            except (TypeError, ValueError):
-                pass
-
-    caption = str(product.get("caption") or "")
-    for pattern, currency in _VISIBLE_PRICE_PATTERNS:
-        match = pattern.search(caption)
-        if not match:
-            continue
-        raw_price = match.group(1).replace(",", ".")
-        try:
-            price_value = float(raw_price)
-        except ValueError:
-            continue
-        if price_value <= 0:
-            continue
-        return (f"{price_value:.2f}", currency)
-    return None
-
-
-def _schema_offer_for_product(product: dict, product_url: str) -> Optional[dict]:
-    visible_price = _extract_visible_schema_price(product)
-    if not visible_price:
-        return None
-    price, currency = visible_price
-    stock_status = str(product.get("stock_status") or "active").lower()
-    availability = (
-        "https://schema.org/OutOfStock"
-        if stock_status == "out_of_stock"
-        else "https://schema.org/InStock"
-    )
-    return {
-        "@type": "Offer",
-        "url": product_url,
-        "price": price,
-        "priceCurrency": currency,
-        "availability": availability,
-        "itemCondition": "https://schema.org/NewCondition",
-    }
 
 
 def _indexnow_enabled() -> bool:
@@ -7077,10 +6869,9 @@ def _build_seo_context(*, title: str, desc: str, image: str = "", url: str = "",
         product_videos = _product_video_urls(product, absolute=True, limit=6)
         date_published = _schema_datetime(product.get("created_at"))
         date_modified = _schema_datetime(product.get("updated_at") or product.get("created_at"), date_published)
-        offer = _schema_offer_for_product(product, product_url)
-        use_product_schema = bool(offer and product_images)
+        # Catalog eligibility is unverified; do not publish merchant Offer claims.
         catalog_item_schema: dict = {
-            "@type": "Product" if use_product_schema else "Thing",
+            "@type": "Thing",
             "@id": catalog_item_schema_id,
             "name": schema_name,
             "description": desc,
@@ -7089,8 +6880,6 @@ def _build_seo_context(*, title: str, desc: str, image: str = "", url: str = "",
         schema_product_id = _product_seo_id(product)
         if schema_product_id is not None:
             catalog_item_schema["identifier"] = str(schema_product_id)
-            if use_product_schema:
-                catalog_item_schema["sku"] = str(schema_product_id)
         if product_category:
             category_label = _clean_seo_title_part(
                 get_category_display_name(product_category, language)
@@ -7103,8 +6892,6 @@ def _build_seo_context(*, title: str, desc: str, image: str = "", url: str = "",
             catalog_item_schema["category"] = category_label
         if product_images:
             catalog_item_schema["image"] = product_images
-        if use_product_schema:
-            catalog_item_schema["offers"] = offer
         video_nodes = []
         if product_videos:
             thumbnail_url = _product_video_thumbnail_url(product)
@@ -7343,13 +7130,12 @@ def _render_seo_template(
     cache_key: str,
     max_age: int = _SEO_PAGE_CACHE_SECONDS,
 ) -> Response:
+    ctx, head_digest = prepare_public_metadata(context, _STOREFRONT_DOMAIN, _safe_jsonld_for_html)
+    cache_key = f"{cache_key}:head:{head_digest}"
     cached = _seo_cached_response(request, cache_key)
     if cached:
         return cached
-    ctx = dict(context)
     ctx["request"] = request
-    if "seo_schema" in ctx:
-        ctx["seo_schema"] = _safe_jsonld_for_html(ctx["seo_schema"])
     content = templates.env.get_template(template_name).render(ctx)
     return _seo_store_and_respond(
         request,

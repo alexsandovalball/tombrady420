@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ seo_title }}</title>
     <meta name="description" content="{{ seo_desc }}">
-    <link rel="canonical" href="{{ seo_url }}">
+    {% if seo_url %}<link rel="canonical" href="{{ seo_url }}">{% endif %}
     {% if previous_url %}<link rel="prev" href="{{ previous_url }}">{% endif %}
     {% if next_url %}<link rel="next" href="{{ next_url }}">{% endif %}
     {% for alternate in seo_alternates or [] %}<link rel="alternate" hreflang="{{ alternate.language }}" href="{{ alternate.href }}">
@@ -37,7 +37,7 @@
     <meta name="twitter:image:alt" content="{{ seo_title }}">
 
     <!-- Schema.org JSON-LD -->
-    <script type="application/ld+json">{{ seo_schema | safe }}</script>
+    {% if seo_schema %}<script type="application/ld+json">{{ seo_schema | safe }}</script>{% endif %}
 
     <!-- Browser icons -->
     <link rel="icon" type="image/svg+xml" href="/assets/site-icon.svg?v=20260805-football-emoji-canonical-v2">

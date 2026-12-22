@@ -85,7 +85,6 @@ ADMIN_DASHBOARD_TOKEN=long-random-private-token
 admin/                 Optional browser dashboard shell, disabled by default
 configs/               Environment, logging, SEO terms, Telegram IP ranges
 database.py            SQLite schema, migrations, queries, registry tables
-docs/                  Compact operator and implementation notes
 handlers/              Telegram command, callback, product, inline handlers
 middleware/            Rate limiting and request deduplication
 notifications/         Notification constants
@@ -98,7 +97,6 @@ webhook_server.py      FastAPI app, startup, webhooks, API, SEO, media streaming
 ```
 
 CI checks Python and JavaScript syntax, audits dependencies, and scans for secrets.
-Use `scripts/runtime_smoke_check.py` and `scripts/seo_smoke_check.py` for deployment checks.
 
 ## Core Behavior
 
@@ -112,12 +110,11 @@ after deletion. This prevents old links, buttons, notifications, and SEO URLs
 from pointing at a different future product.
 
 Admins manage products, users, broadcasts, cache, SEO mappings, bot instances,
-and global settings from Telegram commands. See [Admin Guide](docs/ADMIN_GUIDE.md).
+and global settings from Telegram commands.
 
 The WebApp reads from the same catalog and supports direct product links,
 category pages, related products, media galleries, subscription checks, user
-tracking, and browser-friendly product/category pages. See
-[Implementation Notes](docs/WEBAPP_IMPLEMENTATION.md).
+tracking, and browser-friendly product/category pages.
 
 ## Webhook Identity
 
@@ -240,12 +237,6 @@ changes, and submits them in bounded background batches to participating search
 engines. This is intentionally change-based; page views do not submit URLs.
 Check `/adminstatus` or the admin WebApp monitor for pending, submitted, and
 failed IndexNow counts.
-
-For a quick crawler-facing regression check against a running deployment:
-
-```powershell
-python scripts/seo_smoke_check.py https://your-custom-domain.com --product-id 123
-```
 
 The learner also supports an optional approved taxonomy export file via
 `EXTERNAL_SEO_SIGNALS_FILE`. Use short terms and category mappings only; do not

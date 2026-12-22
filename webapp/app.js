@@ -1904,6 +1904,11 @@
         } catch (_error) {
             searchConsoleInspectionDetails = [];
         }
+        let inspectionHistory = [];
+        try {
+            const parsed = JSON.parse(seoRuntime.search_console_inspection_history || '[]');
+            inspectionHistory = Array.isArray(parsed) ? parsed.slice(0, 7) : [];
+        } catch (_error) {}
         const metrics = data.metrics?.endpoints || {};
         const process = data.process || {};
         const mediaRuntime = data.media_runtime || {};
@@ -2082,10 +2087,13 @@
                 return `${item.status}: ${submitted}, ${target}${note}`;
             });
         }
-        appendAdminTextDetails(panel, 'admin-google-url-inspection', 'Google URL Inspection', 'Daily sample of what Google currently reports for important catalog URLs.', searchConsoleInspectionDetails, item => {
+        appendAdminTextDetails(panel, 'admin-google-url-inspection', 'Google URL Inspection', 'Daily inspection exceptions and unavailable results, not a sitewide index count.', searchConsoleInspectionDetails, item => {
             const status = item.error || item.coverage || item.verdict || 'unknown';
             const flags = [];
             if (item.fetch && item.fetch !== 'SUCCESSFUL') flags.push(`fetch ${item.fetch}`);
+            if (item.last_crawl_time) flags.push('last crawled ' + item.last_crawl_time);
+            if (item.robots === 'DISALLOWED') flags.push('robots disallowed');
+            if (item.indexing_state && item.indexing_state.startsWith('BLOCKED_')) flags.push(item.indexing_state);
             if (item.canonical_mismatch) {
                 flags.push('canonical mismatch');
                 if (item.declared_canonical) flags.push('declared: ' + item.declared_canonical);
@@ -2093,6 +2101,9 @@
             }
             return `${item.url || 'URL'}: ${status}${flags.length ? ` · ${flags.join(' · ')}` : ''}`;
         }, 8);
+        appendAdminTextDetails(panel, 'admin-google-inspection-history', 'URL Inspection History',
+            'Last seven attempts; sample results are not a sitewide index rate.', inspectionHistory, item =>
+                `${item.at || 'unknown'} · ${item.status || 'unknown'}: ${formatAdminCount(item.inspected)}/${formatAdminCount(item.requested)} usable, ${formatAdminCount(item.indexed)} indexed, ${formatAdminCount(item.issues)} issues, ${formatAdminCount(item.failed)} unavailable`, 7);
         appendAdminTextDetails(panel, 'admin-top-locations', 'Top Visitor Locations', 'Human visitors only; crawler traffic is excluded.', data.top_visitor_locations || [], item => {
             const place = [item.city, item.region, item.country].filter(part => part && part !== 'Unknown').join(', ') || 'Unknown';
             return `${place}: ${formatAdminCount(item.visitors)} visitors, ${formatAdminCount(item.visits)} visits`;
@@ -2199,7 +2210,7 @@
                     changed: seoRuntime.search_console_inspection_last_issues,
                     unit: 'issues',
                     at: seoRuntime.search_console_inspection_last_attempt_at,
-                    extra: `${formatAdminCount(seoRuntime.search_console_inspection_last_indexed)}/${formatAdminCount(seoRuntime.search_console_inspection_last_inspected)} indexed · ${formatAdminCount(seoRuntime.search_console_inspection_last_canonical_mismatches)} canonical, ${formatAdminCount(seoRuntime.search_console_inspection_last_soft_404s)} soft 404, ${formatAdminCount(seoRuntime.search_console_inspection_last_server_errors)} server, ${formatAdminCount(seoRuntime.search_console_inspection_last_blocked)} blocked`,
+                    extra: `${formatAdminCount(seoRuntime.search_console_inspection_last_indexed)}/${formatAdminCount(seoRuntime.search_console_inspection_last_inspected)} indexed · ${formatAdminCount(seoRuntime.search_console_inspection_last_failed)} unavailable · ${formatAdminCount(seoRuntime.search_console_inspection_last_canonical_mismatches)} canonical, ${formatAdminCount(seoRuntime.search_console_inspection_last_soft_404s)} soft 404, ${formatAdminCount(seoRuntime.search_console_inspection_last_server_errors)} server, ${formatAdminCount(seoRuntime.search_console_inspection_last_blocked)} blocked`,
                     error: seoRuntime.search_console_inspection_last_error
                 }
             ],
