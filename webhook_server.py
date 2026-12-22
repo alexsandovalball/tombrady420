@@ -6970,12 +6970,7 @@ async def _missing_product_redirect(
     slug: str = "",
     language: str = "en",
 ) -> Response:
-    """Redirect stale public product URLs to the closest active catalog page.
-
-    A temporary redirect avoids permanently teaching search engines that a
-    deleted product ID has been replaced, which matters while the catalog is
-    actively maintained.
-    """
+    """Render a truthful unavailable response without redirecting to unrelated content."""
     fallback_path = _localized_path("/", language)
     fallback_label = _seo_ui(language)["home"]
     try:
@@ -7012,18 +7007,6 @@ async def _missing_product_redirect(
             fallback_path = _localized_path(inferred_path, language)
             fallback_label = "Related catalog"
 
-    current_path = request.url.path.rstrip("/") or "/"
-    target_path = fallback_path.rstrip("/") or "/"
-    if target_path != current_path:
-        return RedirectResponse(
-            url=fallback_path,
-            status_code=status.HTTP_302_FOUND,
-            headers={
-                "Cache-Control": "no-store",
-                "X-SEO-Fallback": "missing-product",
-            },
-        )
-
     ctx = _build_seo_context(
         title="Product unavailable | Top Shelf Cali Plug",
         desc="This product is no longer available. Browse the closest active catalog selection.",
@@ -7041,7 +7024,7 @@ async def _missing_product_redirect(
     return HTMLResponse(
         content=content,
         status_code=status.HTTP_404_NOT_FOUND,
-        headers={"Cache-Control": "public, max-age=300"},
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"},
     )
 
 
