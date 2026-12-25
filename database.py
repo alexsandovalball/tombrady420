@@ -3,6 +3,7 @@ Database models and operations for the media catalog bot.
 Uses SQLite with aiosqlite for async operations.
 """
 import aiosqlite
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from collections import OrderedDict, defaultdict
@@ -3360,19 +3361,32 @@ class Database:
                 WHERE source_text = ? AND source_lang = ? AND target_lang = ?
             """, (source_text, source_lang, target_lang)) as cursor:
                 row = await cursor.fetchone()
-                
-                if row:
-                    # Update usage statistics
-                    await db.execute("""
-                        UPDATE translation_cache
-                        SET used_count = used_count + 1, last_used = ?
-                        WHERE source_text = ? AND source_lang = ? AND target_lang = ?
-                    """, (datetime.now(), source_text, source_lang, target_lang))
-                    await db.commit()
-                    
-                    return row[0]
-                
+
+            if row is None:
                 return None
+
+            # A saved result must not depend on optional usage bookkeeping.
+            # WAL readers can succeed even while a different connection writes.
+            try:
+                await db.execute("PRAGMA busy_timeout = 25")
+                await db.execute("""
+                    UPDATE translation_cache
+                    SET used_count = used_count + 1, last_used = ?
+                    WHERE source_text = ? AND source_lang = ? AND target_lang = ?
+                """, (datetime.now(), source_text, source_lang, target_lang))
+                await db.commit()
+            except sqlite3.OperationalError as exc:
+                # Match primary codes, including extended busy/locked codes.
+                if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED
+                ):
+                    raise
+                # This dedicated connection is closed on exit (rolling back
+                # any uncommitted statistics). Current captions are retained
+                # independently of the usage timestamp.
+                logger.debug("Translation cache usage update skipped: database busy")
+
+            return row[0]
 
     async def get_cached_translation_coverage(
         self,

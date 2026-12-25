@@ -4937,6 +4937,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         global _wp_block_counter
         path = request.url.path
         path_lower = path.lower()
+        client_ip = get_client_ip(request)
 
         blocked = (
             path_lower.startswith(_WP_PREFIX_PATTERNS)
@@ -4946,7 +4947,6 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
         if blocked:
             _wp_block_counter += 1
-            client_ip = get_client_ip(request)
             now = _time.monotonic()
             last_seen = _sensitive_scan_log_last_seen.get(client_ip, 0.0)
             if now - last_seen >= _SENSITIVE_SCAN_LOG_INTERVAL_SECONDS:
@@ -4979,6 +4979,75 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 client_ip,
             )
             return Response(status_code=499)
+
+
+class PublicReadAdmissionGuard:
+    """Bound expensive public reads across IPs, without queuing excess work.
+
+    Separate per-process limits isolate page rendering from media transfers.
+    No client identity or user-agent exemptions; webhook, staff, health and
+    static routes retain their existing middleware and authentication.
+    """
+
+    def __init__(self, app, page_limit=12, media_limit=8):
+        self.app = app
+        self.limits = {"page": page_limit, "media": media_limit}
+        self.active = {"page": 0, "media": 0}
+        self.rejected = {"page": 0, "media": 0}
+        self.last_log = float("-inf")
+
+    @staticmethod
+    def _pool(scope):
+        if scope["type"] != "http" or scope.get("method") not in ("GET", "HEAD"):
+            return None
+        parts = scope.get("path", "").strip("/").split("/")
+        if parts[:2] == ["media", "products"]:
+            return "media"
+        if parts[0] in SUPPORTED_LANGUAGES:
+            parts = parts[1:]
+        if not parts or parts[0] in ("", "product", "category", "learn", "sitemap.xml"):
+            return "page"
+        return None
+
+    async def __call__(self, scope, receive, send):
+        pool = self._pool(scope)
+        if pool is None:
+            await self.app(scope, receive, send)
+            return
+
+        # No await between the check and increment: atomic in the server's
+        # event loop. Fail fast rather than collecting unbounded waiters.
+        if self.active[pool] >= self.limits[pool]:
+            self.rejected[pool] += 1
+            now = _time.monotonic()
+            if now - self.last_log >= 30:
+                self.last_log = now
+                logger.warning(
+                    "[public_admission] saturated pool=%s active=%d limit=%d rejected_total=%d",
+                    pool, self.active[pool], self.limits[pool], self.rejected[pool],
+                )
+            await send({
+                "type": "http.response.start",
+                "status": 429,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"cache-control", b"no-store"),
+                    (b"retry-after", b"3"),
+                ],
+            })
+            await send({
+                "type": "http.response.body",
+                "body": b"" if scope["method"] == "HEAD" else b"Temporarily busy. Please retry shortly.",
+            })
+            return
+
+        self.active[pool] += 1
+        try:
+            # Pure ASGI middleware retains the slot through body streaming,
+            # not just until headers. Exceptions and disconnects release it.
+            await self.app(scope, receive, send)
+        finally:
+            self.active[pool] -= 1
 
 
 class CacheControlMiddleware(BaseHTTPMiddleware):
@@ -5099,6 +5168,7 @@ class AnalyticsSessionMiddleware(BaseHTTPMiddleware):
 # Middleware stack – order matters: FastAPI applies these in reverse registration
 # order, so the last registered runs first.  We want:
 #   SecurityMiddleware (outermost – reject scans before any other work)
+#   PublicReadAdmissionGuard
 #   GlobalRateLimiter
 #   AnalyticsSessionMiddleware
 #   CacheControlMiddleware
@@ -5109,6 +5179,7 @@ app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(CacheControlMiddleware)
 app.add_middleware(AnalyticsSessionMiddleware)
 app.add_middleware(GlobalRateLimiter)
+app.add_middleware(PublicReadAdmissionGuard)
 app.add_middleware(SecurityMiddleware)
 
 # Jinja2 templates for SSR/SEO pages
