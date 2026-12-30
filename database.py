@@ -5166,7 +5166,7 @@ class Database:
 
     async def retire_off_audience_seo_mappings(self, *, limit: int = 500) -> int:
         """Disable auto-learned SEO mappings that are clearly off-audience noise."""
-        from utils.seo_autolearn import has_search_audience_intent, is_bad_auto_seo_term
+        from utils.seo_autolearn import automatic_mapping_allowed
 
         limit = max(1, min(int(limit or 500), 5000))
         async with self.get_connection() as db:
@@ -5188,12 +5188,7 @@ class Database:
             for row in rows:
                 term = str(row.get("term") or "")
                 language = str(row.get("language") or "").lower()
-                if is_bad_auto_seo_term(term):
-                    retired_ids.append(row["id"])
-                    continue
-                # Non-English auto variants should only survive when the phrase
-                # itself carries cannabis/mushroom/community intent.
-                if language and language != "en" and not has_search_audience_intent(term):
+                if not automatic_mapping_allowed(term, language):
                     retired_ids.append(row["id"])
 
             if not retired_ids:
@@ -5309,6 +5304,7 @@ class Database:
         *,
         replace_dates: bool = False,
         replace_since: Optional[str] = None,
+        replace_until: Optional[str] = None,
     ) -> int:
         """Insert/update Search Console query snapshots."""
         from utils.seo_terms import normalize_term
@@ -5347,8 +5343,8 @@ class Database:
         async with self.get_connection() as db:
             if replace_since:
                 await db.execute(
-                    "DELETE FROM search_console_query_events WHERE source_date >= ?",
-                    (str(replace_since)[:20],),
+                    "DELETE FROM search_console_query_events WHERE source_date >= ?" + (" AND source_date <= ?" if replace_until else ""),
+                    (str(replace_since)[:20], str(replace_until)[:20]) if replace_until else (str(replace_since)[:20],),
                 )
             elif replace_dates:
                 source_dates = sorted({row[-1] for row in normalized_rows})
@@ -5383,6 +5379,7 @@ class Database:
         rows: List[Dict[str, Any]],
         *,
         replace_since: Optional[str] = None,
+        replace_until: Optional[str] = None,
     ) -> int:
         """Replace country/device Search Console aggregates without double-counting page evidence."""
         from utils.seo_terms import normalize_term
@@ -5414,8 +5411,8 @@ class Database:
         async with self.get_connection() as db:
             if replace_since:
                 await db.execute(
-                    "DELETE FROM search_console_dimension_events WHERE source_date >= ?",
-                    (str(replace_since)[:20],),
+                    "DELETE FROM search_console_dimension_events WHERE source_date >= ?" + (" AND source_date <= ?" if replace_until else ""),
+                    (str(replace_since)[:20], str(replace_until)[:20]) if replace_until else (str(replace_since)[:20],),
                 )
             if normalized_rows:
                 await db.executemany(
@@ -5442,16 +5439,21 @@ class Database:
         rows: List[Dict[str, Any]],
         *,
         replace_since: Optional[str] = None,
+        replace_until: Optional[str] = None,
+        replace_types: Optional[List[str]] = None,
     ) -> int:
         """Replace imported image/video Search Console rows for returned dates."""
         from utils.seo_terms import normalize_term
 
+        allowed_types = {"image", "video"} if replace_types is None else set(replace_types) & {"image", "video"}
+        if not allowed_types:
+            return 0
         normalized_rows = []
         seen = set()
         for row in rows or []:
             search_type = str(row.get("search_type") or "").strip().lower()
             source_date = str(row.get("date") or row.get("source_date") or "").strip()
-            if search_type not in {"image", "video"} or not source_date:
+            if search_type not in allowed_types or not source_date:
                 continue
             query = str(row.get("query") or "").strip()
             normalized_query = normalize_term(query)
@@ -5476,10 +5478,13 @@ class Database:
 
         async with self.get_connection() as db:
             if replace_since:
-                await db.execute(
-                    "DELETE FROM search_console_media_events WHERE source_date >= ?",
-                    (str(replace_since)[:20],),
-                )
+                for search_type in sorted(allowed_types):
+                    await db.execute(
+                        "DELETE FROM search_console_media_events WHERE search_type = ? AND source_date >= ?"
+                        + (" AND source_date <= ?" if replace_until else ""),
+                        (search_type, str(replace_since)[:20], str(replace_until)[:20])
+                        if replace_until else (search_type, str(replace_since)[:20]),
+                    )
             else:
                 partitions = sorted({(row[3], row[8]) for row in normalized_rows})
                 await db.executemany(

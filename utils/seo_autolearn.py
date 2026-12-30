@@ -366,3 +366,11 @@ def infer_seo_query_mapping(
         return None
 
     return best
+
+
+def automatic_mapping_allowed(term: str, language: str) -> bool:
+    """A generated mapping must meet the same rule before and after approval."""
+    language = str(language or "").lower()
+    return not is_bad_auto_seo_term(term) and (
+        not language or language == "en" or has_search_audience_intent(term)
+    )

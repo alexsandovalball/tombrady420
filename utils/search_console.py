@@ -257,6 +257,8 @@ def _query_search_analytics(
     rows: list[dict[str, Any]] = []
     requests_made = 0
     start_row = 0
+    complete = False
+    malformed = False
     page_size = min(1000, row_limit)
 
     while len(rows) < row_limit:
@@ -313,10 +315,16 @@ def _query_search_analytics(
                 "error": "invalid JSON response: expected an object",
                 "http_status": int(response.status_code or 0),
             }
-        batch = payload.get("rows") or []
+        batch = payload.get("rows", [])
+        if not isinstance(batch, list):
+            return {"rows": rows, "requests": requests_made, "error": "invalid rows", "http_status": 200}
         for item in batch:
+            if not isinstance(item, dict):
+                malformed = True
+                continue
             keys = item.get("keys") or []
-            if len(keys) != len(dimensions):
+            if not isinstance(keys, list) or len(keys) != len(dimensions):
+                malformed = True
                 continue
             keyed = dict(zip(dimensions, keys))
             rows.append({
@@ -332,10 +340,12 @@ def _query_search_analytics(
                 "position": float(item.get("position") or 0),
             })
         if len(batch) < batch_limit:
+            complete = not malformed
             break
         start_row += len(batch)
 
-    return {"rows": rows, "requests": requests_made, "error": "", "http_status": 200}
+    return {"rows": rows, "requests": requests_made, "error": "", "http_status": 200,
+            "complete": complete, "incomplete_reason": "malformed rows" if malformed else ("row limit reached" if not complete else "")}
 
 
 def _fetch_search_console_data_sync(
@@ -383,6 +393,7 @@ def _fetch_search_console_data_sync(
     successful_empty_property = ""
     total_requests = 0
     selected_property = ""
+    selected_complete = False
     selected_rows: list[dict[str, Any]] = []
     for candidate_site_url in _search_console_site_candidates(site_url):
         encoded_site = urllib.parse.quote(candidate_site_url, safe="")
@@ -413,6 +424,7 @@ def _fetch_search_console_data_sync(
         if rows:
             selected_property = candidate_site_url
             selected_rows = rows
+            selected_complete = bool(result.get("complete"))
             if candidate_site_url != site_url:
                 logger.info(
                     "[search_console] alternate_property_used configured_site_url=%s site_url=%s rows=%d",
@@ -421,11 +433,12 @@ def _fetch_search_console_data_sync(
                     len(rows),
                 )
             break
-        if not successful_empty_property:
+        if result.get("complete") and not successful_empty_property:
             successful_empty_property = candidate_site_url
 
     if not selected_property:
         selected_property = successful_empty_property
+        selected_complete = bool(successful_empty_property)
     if not selected_property:
         return {
             "status": "api_error",
@@ -447,7 +460,8 @@ def _fetch_search_console_data_sync(
     encoded_site = urllib.parse.quote(selected_property, safe="")
     endpoint = f"https://searchconsole.googleapis.com/webmasters/v3/sites/{encoded_site}/searchAnalytics/query"
     media_limit = min(500, total_limit)
-    media_errors: list[str] = []
+    complete_slices = {"web": selected_complete, "dimensions": False, "image": False, "video": False}
+    media_errors: list[str] = [] if selected_complete else ["web: incomplete response"]
     dimension_result = _query_search_analytics(
         requests,
         endpoint=endpoint,
@@ -461,7 +475,10 @@ def _fetch_search_console_data_sync(
     total_requests += int(dimension_result.get("requests") or 0)
     if dimension_result.get("error"):
         media_errors.append(f"dimensions: {dimension_result.get('error')}")
+    elif not dimension_result.get("complete"):
+        media_errors.append("dimensions: incomplete response")
     else:
+        complete_slices["dimensions"] = True
         dimension_rows = list(dimension_result.get("rows") or [])
         for row in dimension_rows:
             row["property_url"] = selected_property
@@ -480,6 +497,10 @@ def _fetch_search_console_data_sync(
         if result.get("error"):
             media_errors.append(f"{search_type}: {result.get('error')}")
             continue
+        if not result.get("complete"):
+            media_errors.append(f"{search_type}: incomplete response")
+            continue
+        complete_slices[search_type] = True
         for row in result.get("rows") or []:
             row["property_url"] = selected_property
             media_rows.append(row)
@@ -493,7 +514,10 @@ def _fetch_search_console_data_sync(
         "property_url": selected_property,
         "requests": total_requests,
         "http_status": 200,
-        "partial": bool(media_errors),
+        "partial": not all(complete_slices.values()),
+        "complete_slices": complete_slices,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
         "error": "; ".join(media_errors),
     }
 

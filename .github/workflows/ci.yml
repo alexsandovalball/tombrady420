@@ -35,7 +35,7 @@ jobs:
           cache: pip
       - name: Install dependency auditor
         id: auditor
-        run: python -m pip install pip-audit
+        run: python -m pip install pip-audit setuptools==84.1.0
       - name: Resolve application dependencies without installing them
         run: |
           python -m pip install --dry-run --ignore-installed --only-binary=:all: \

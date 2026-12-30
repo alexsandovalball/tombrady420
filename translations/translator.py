@@ -248,6 +248,10 @@ class TranslationService:
         return None
     
     async def translate(self, text: str, target_lang: str, source_lang: str = "en") -> str:
+        value, _ = await self.translate_with_status(text, target_lang, source_lang)
+        return value
+
+    async def translate_with_status(self, text: str, target_lang: str, source_lang: str = "en") -> Tuple[str, bool]:
         """
         Translate text from source language to target language asynchronously.
         
@@ -264,19 +268,19 @@ class TranslationService:
         normalized_source = normalize_language_code(source_lang)
         
         # No translation needed if target is same as source
-        if normalized_target == normalized_source:
-            return text
+        if not text or normalized_target == normalized_source:
+            return text, True
         
         # Validate language code
         if not is_valid_language(target_lang):
             logger.warning(f"Invalid language code: {target_lang}, using default")
-            return text
+            return text, False
         
         # Check in-memory cache first
         cache_key = f"{normalized_source}:{normalized_target}:{text}"
         cached = self._cache.get(cache_key)
         if cached is not None:
-            return cached
+            return cached, True
         
         # Check database cache if available
         if self._db:
@@ -285,7 +289,7 @@ class TranslationService:
                 if db_cached:
                     # Also update in-memory cache
                     self._cache.set(cache_key, db_cached)
-                    return db_cached
+                    return db_cached, True
             except Exception as e:
                 logger.error(f"Error checking database translation cache: {e}")
 
@@ -294,7 +298,7 @@ class TranslationService:
         retry_at = self._failure_backoff.get(cache_key)
         if retry_at is not None:
             if retry_at > now:
-                return text
+                return text, False
             self._failure_backoff.pop(cache_key, None)
 
         try:
@@ -302,7 +306,7 @@ class TranslationService:
             protected_text, placeholder_map = protect_placeholders(text)
 
             if not await self._wait_for_request_slot():
-                return text
+                return text, False
             
             # Run translation in thread pool to avoid blocking event loop
             loop = asyncio.get_running_loop()
@@ -335,7 +339,7 @@ class TranslationService:
                     logger.error(f"Error saving translation to database: {e}")
             
             self._failure_backoff.pop(cache_key, None)
-            return translated
+            return translated, True
         except Exception as e:
             # Provider throttling is recoverable. Keep the original text for
             # this request and defer only this pair instead of retrying it on
@@ -369,7 +373,7 @@ class TranslationService:
                 self._provider_backoff_seconds,
                 type(e).__name__,
             )
-            return text  # Return original text if translation fails
+            return text, False  # Original text is a fallback, not a translation
     
     async def get_string(self, key: str, lang: str = DEFAULT_LANGUAGE, **kwargs) -> str:
         """

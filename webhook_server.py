@@ -70,6 +70,7 @@ from utils.seo_terms import (
     normalize_term,
 )
 from utils.seo_autolearn import (
+    automatic_mapping_allowed,
     build_taxonomy_profiles,
     has_cannabis_search_intent,
     has_mushroom_search_intent,
@@ -3035,7 +3036,26 @@ async def _expand_auto_learn_mapping_variants(term: str, source_language: str = 
     return cleaned
 
 
-async def _publish_seo_mapping_changes(mappings: List[Dict[str, Any]]) -> int:
+async def _visible_seo_notes_before(mappings: List[Dict[str, Any]]) -> Dict[tuple, tuple]:
+    """Capture the visible text before an automated mapping update."""
+    keys = {
+        (str(row.get("category") or "").strip(),
+         str(row.get("subcategory") or "").strip(),
+         _normalize_seo_language(row.get("language") or "en"))
+        for row in mappings if str(row.get("category") or "").strip()
+    }
+    before = {}
+    for category, subcategory, language in keys:
+        rows = await _catalog_db.get_seo_side_notes(
+            category, subcategory, language=language, limit=Config.SEO_SIDE_NOTE_LIMIT,
+        )
+        before[(category, subcategory, language)] = tuple(str(row.get("term") or "") for row in rows)
+    return before
+
+
+async def _publish_seo_mapping_changes(
+    mappings: List[Dict[str, Any]], *, before: Dict[tuple, tuple],
+) -> int:
     """Invalidate rendered SEO pages and announce every affected public URL."""
     global _seo_response_cache_bytes
     if not mappings:
@@ -3079,7 +3099,9 @@ async def _publish_seo_mapping_changes(mappings: List[Dict[str, Any]]) -> int:
                 normalize_term(row.get("term") or "")
                 for row in visible_rows
             }
-            if changed_terms & visible_terms:
+            prior = before.get((category, subcategory, language))
+            current = tuple(str(row.get("term") or "") for row in visible_rows)
+            if prior is not None and prior != current and changed_terms & visible_terms:
                 visible_change = True
                 break
         if not visible_change:
@@ -3591,6 +3613,8 @@ async def _promote_approved_external_signals() -> int:
                 item.get("language") or "en",
             )
         for variant in variants:
+            if not automatic_mapping_allowed(variant["term"], variant.get("language") or "en"):
+                continue
             approvals.append({
                 "term": variant["term"],
                 "language": variant["language"],
@@ -3607,6 +3631,7 @@ async def _promote_approved_external_signals() -> int:
     if not approvals:
         return 0
 
+    before = await _visible_seo_notes_before(approvals)
     promoted = await _catalog_db.upsert_seo_query_mappings(
         approvals,
         source="external_signal",
@@ -3614,7 +3639,7 @@ async def _promote_approved_external_signals() -> int:
     )
     if promoted:
         _invalidate_seo_query_mapping_cache()
-        await _publish_seo_mapping_changes(approvals)
+        await _publish_seo_mapping_changes(approvals, before=before)
     logger.info("[seo_external] promoted=%d signals=%d", promoted, len(candidates))
     return promoted
 
@@ -4106,19 +4131,39 @@ async def _import_search_console_signals(
             "search_console_inspection_last_error": str(exc)[:500],
         })
 
-    replace_since = (datetime.utcnow().date() - timedelta(days=Config.SEARCH_CONSOLE_LOOKBACK_DAYS)).isoformat()
-    imported_media_rows = await _catalog_db.replace_search_console_media_events(
-        media_rows,
-        replace_since=replace_since,
-    )
-    imported_dimension_rows = await _catalog_db.replace_search_console_dimension_events(
-        dimension_rows,
-        replace_since=replace_since,
-    )
-    if imported_media_rows or media_rows or imported_dimension_rows or dimension_rows:
+    # Replace only complete slices in the actual requested date window.
+    complete = fetch_result.get("complete_slices") or {}
+    replace_since = fetch_result.get("start_date")
+    replace_until = fetch_result.get("end_date")
+    if not replace_since or not replace_until:
+        complete = {}
+    # Reporting tables have no property key. Never replace their contents
+    # with data from a different fallback property.
+    if fetch_property != str(setup.get("site_url") or "").strip():
+        complete = {}
+        fetch_error = ("property mismatch; " + fetch_error).strip("; ")
+    stale = [name for name in ("web", "dimensions", "image", "video")
+             if complete.get(name) is not True]
+    if stale:
+        fetch_error = ("retained stale slices: " + ", ".join(stale) + "; " + fetch_error).strip("; ")[:500]
+    imported_media_rows = 0
+    imported_dimension_rows = 0
+    media_types = [name for name in ("image", "video") if complete.get(name) is True]
+    if media_types:
+        imported_media_rows = await _catalog_db.replace_search_console_media_events(
+            media_rows, replace_since=replace_since, replace_until=replace_until, replace_types=media_types,
+        )
+    if complete.get("dimensions") is True:
+        imported_dimension_rows = await _catalog_db.replace_search_console_dimension_events(
+            dimension_rows, replace_since=replace_since, replace_until=replace_until,
+        )
+    if media_types or complete.get("dimensions") is True:
         _invalidate_admin_status_cache()
-    if not rows:
-        await _catalog_db.upsert_search_console_query_events([], replace_since=replace_since)
+    if not rows or complete.get("web") is not True:
+        if complete.get("web") is True:
+            await _catalog_db.upsert_search_console_query_events(
+                [], replace_since=replace_since, replace_until=replace_until,
+            )
         logger.info(
             "[search_console] rows=0 stored=0 approved_signals=0 site_url=%s auth=%s lookback_days=%s row_limit=%s",
             setup["site_url"],
@@ -4128,7 +4173,7 @@ async def _import_search_console_signals(
         )
         await _set_runtime_settings({
             "search_console_import_last_attempt_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
-            "search_console_import_last_status": "ok_empty",
+            "search_console_import_last_status": "partial" if stale else "ok_empty",
             "search_console_import_last_rows": 0,
             "search_console_import_last_signals": 0,
             "search_console_import_last_signal_candidates": 0,
@@ -4144,6 +4189,7 @@ async def _import_search_console_signals(
     imported_rows = await _catalog_db.upsert_search_console_query_events(
         rows,
         replace_since=replace_since,
+        replace_until=replace_until,
     )
     if imported_rows:
         _invalidate_admin_status_cache()
@@ -4178,7 +4224,7 @@ async def _import_search_console_signals(
     )
     await _set_runtime_settings({
         "search_console_import_last_attempt_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
-        "search_console_import_last_status": "ok",
+        "search_console_import_last_status": "partial" if stale else "ok",
         "search_console_import_last_rows": imported_rows,
         "search_console_import_last_signals": imported_signals,
         "search_console_import_last_signal_candidates": len(signals),
@@ -4289,7 +4335,10 @@ async def _seo_auto_learn_once() -> int:
             skipped += 1
             suppressed.append({**item, "query": query, "reason": "no_confident_mapping"})
             continue
-        if not has_search_audience_intent(query) and inferred.get("reason") != "catalog":
+        candidate_language = str(item.get("language") or "en").lower()
+        if not has_search_audience_intent(query) and (
+            candidate_language != "en" or inferred.get("reason") != "catalog"
+        ):
             skipped += 1
             suppressed.append({**item, "query": query, "reason": "off_audience"})
             continue
@@ -4302,6 +4351,15 @@ async def _seo_auto_learn_once() -> int:
             continue
 
         learned_terms = await _expand_auto_learn_mapping_variants(query, item.get("language") or "en")
+        # Match retirement policy; do not repeatedly approve rejected variants.
+        learned_terms = [
+            variant for variant in learned_terms
+            if automatic_mapping_allowed(variant["term"], variant.get("language") or "en")
+        ]
+        if not learned_terms:
+            skipped += 1
+            suppressed.append({**item, "query": query, "reason": "off_audience"})
+            continue
         for learned_term in learned_terms:
             approvals.append({
                 "term": learned_term["term"],
@@ -4351,6 +4409,7 @@ async def _seo_auto_learn_once() -> int:
             })
         return external_imports + external_promoted + retired_noise
 
+    before = await _visible_seo_notes_before(approvals)
     approved = await _catalog_db.upsert_seo_query_mappings(
         approvals,
         source="auto_learn",
@@ -4358,7 +4417,7 @@ async def _seo_auto_learn_once() -> int:
     )
     if approved:
         _invalidate_seo_query_mapping_cache()
-        await _publish_seo_mapping_changes(approvals)
+        await _publish_seo_mapping_changes(approvals, before=before)
     suppressed_count = 0
     if suppressed:
         suppressed_count = await _catalog_db.suppress_seo_auto_learning_candidates(
@@ -9221,20 +9280,27 @@ async def get_products(
 
     # Batch-translate all captions in a single pass to reduce overhead
     captions = [p.get("caption") or "" for p in products]
+    caption_status = [not caption or not lang or lang == "en" for caption in captions]
     if lang and lang != "en":
-        try:
-            captions = await translation_service.translate_batch(captions, lang, source_lang="en")
-        except Exception as e:
-            logger.debug(f"Batch caption translation failed: {e}")
-            # Fall back to original captions
+        for index, original in enumerate(captions):
+            if not original:
+                continue
+            try:
+                captions[index], caption_status[index] = await translation_service.translate_with_status(
+                    original, lang, source_lang="en"
+                )
+            except Exception as exc:
+                logger.debug("Caption translation failed: %s", type(exc).__name__)
+    translations_complete = all(caption_status)
 
     items = []
-    for product, caption in zip(products, captions):
+    for product, caption, translated in zip(products, captions, caption_status):
         media_info = _collect_media_info(product)
         stock_status = str(product.get("stock_status") or "active").lower()
         items.append({
             "id": product.get("id"),
             "caption": caption,
+            "translation_complete": translated,
             "category": product.get("category") or "",
             "subcategory": product.get("subcategory") or "",
             "subcategory_display": get_subcategory_display_name(product.get("subcategory"), lang) if product.get("subcategory") else "",
@@ -9248,6 +9314,7 @@ async def get_products(
     
     payload = json.dumps({
         "items": items,
+        "translations_complete": translations_complete,
         "total": total,
         "bot": bot.username if bot and getattr(bot, "username", None) else None,
         "order_contact": order_contact,
@@ -9256,13 +9323,14 @@ async def get_products(
         "order_links": order_links
     })
 
-    _api_result_cache_set(cache_key, payload)
+    if translations_complete:
+        _api_result_cache_set(cache_key, payload)
 
     metrics.record("api_products", (_time.monotonic() - _t0) * 1000)
     return Response(
         content=payload,
         media_type="application/json",
-        headers={"Cache-Control": "public, max-age=30"}
+        headers={"Cache-Control": "public, max-age=30" if translations_complete else "no-store"}
     )
 
 
@@ -9332,11 +9400,14 @@ async def get_product_detail(request: Request, product_id: int, lang: str = "en"
     public_product_id = _product_public_id(product) or internal_product_id
 
     caption = product.get("caption") or ""
-    if lang and lang != "en":
+    translation_complete = not caption or not lang or lang == "en"
+    if not translation_complete:
         try:
-            caption = await translation_service.translate(caption, lang, source_lang="en")
+            caption, translation_complete = await translation_service.translate_with_status(
+                caption, lang, source_lang="en"
+            )
         except Exception:
-            pass  # Fall back to original caption
+            pass  # The fallback is deliberately not cached.
 
     media_info = _collect_media_info(product)
     order_contact = await _catalog_db.get_order_contact()
@@ -9354,6 +9425,7 @@ async def get_product_detail(request: Request, product_id: int, lang: str = "en"
         "id": internal_product_id,
         "public_id": public_product_id,
         "caption": caption,
+        "translation_complete": translation_complete,
         "category": product.get("category") or "",
         "subcategory": product.get("subcategory") or "",
         "subcategory_display": get_subcategory_display_name(product.get("subcategory"), lang) if product.get("subcategory") else "",
@@ -9370,12 +9442,13 @@ async def get_product_detail(request: Request, product_id: int, lang: str = "en"
         "bot_deep_link": bot_deep_link,
     })
 
-    _api_result_cache_set(cache_key, payload)
+    if translation_complete:
+        _api_result_cache_set(cache_key, payload)
 
     return Response(
         content=payload,
         media_type="application/json",
-        headers={"Cache-Control": "public, max-age=30"},
+        headers={"Cache-Control": "public, max-age=30" if translation_complete else "no-store"},
     )
 
 

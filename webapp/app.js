@@ -3404,7 +3404,8 @@
             const cacheAge = cached ? Date.now() - cached.timestamp : Infinity;
             
             // Use short-lived page cache so back/forward category browsing stays responsive.
-            if (cached && cacheAge < CONFIG.PRODUCT_CACHE_TTL_MS) {
+            if (cached && cacheAge < CONFIG.PRODUCT_CACHE_TTL_MS &&
+                (lang === 'en' || cached.data.translations_complete === true)) {
                 logger.apiCall('load_products', 'cache_hit', { 
                     url, 
                     cache_age_ms: cacheAge,
@@ -3443,11 +3444,12 @@
                 response_time_ms: responseTime
             });
             
-            // Cache the response
-            state.cache[cacheKey] = {
-                data: data,
-                timestamp: Date.now()
-            };
+            // Do not retain a localized fallback after a translation is saved.
+            if (lang === 'en' || data.translations_complete === true) {
+                state.cache[cacheKey] = { data, timestamp: Date.now() };
+            } else {
+                delete state.cache[cacheKey];
+            }
             
             // Prevent memory leaks: cleanup old cache entries (LRU-like policy)
             const cacheKeys = Object.keys(state.cache);
