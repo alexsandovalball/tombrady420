@@ -9,7 +9,7 @@ from database import Database
 from utils.helpers import send_media_message, is_admin, get_user_lang_async
 from utils.navigation_screen import NavigationScreen
 from utils.media_resolver import MediaResolver, collect_product_media
-from utils.pagination import product_return_route
+from utils.pagination import product_return_route, product_media_callback, product_media_index
 from utils.categories import canonicalize_subcategory, format_category_info, get_catalog_ui_text
 from translations.translator import translate_text_async
 
@@ -157,13 +157,13 @@ def _build_media_fallback_keyboard(
     return InlineKeyboardMarkup(buttons)
 
 
-async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int):
+async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int, media_index: int | None = None):
     """Keep all media for the active view together; retire it on navigation."""
     async with NavigationScreen(update, context) as screen:
-        await _show_product_media(update, context, product_id, screen)
+        await _show_product_media(update, context, product_id, screen, media_index)
 
 
-async def _show_product_media(update, context, product_id, screen):
+async def _show_product_media(update, context, product_id, screen, media_index=None):
     loading_action_task: asyncio.Task | None = None
     try:
         product = await db.get_product(product_id)
@@ -188,6 +188,9 @@ async def _show_product_media(update, context, product_id, screen):
         # An untracked notification/deep link has no verified originating page.
         source_view = screen.source_view(update)
         callback_parts = (getattr(update.callback_query, "data", "") or "").split("|")
+        if media_index is not None and screen.state is not None:
+            if source_view and (source_view.get("kind") != "product" or source_view.get("product_id") != product_id):
+                return
         exact_origin = (
             source_view.get("kind") == "listing"
             and len(callback_parts) >= 3
@@ -226,7 +229,15 @@ async def _show_product_media(update, context, product_id, screen):
             "kind": "product", "product_id": product_id,
             "return_callback": back_callback, "search_query": search_query,
         }
-        navigation_buttons = _build_navigation_buttons(back_callback, back_label)
+        marked_back = back_callback + "|r00000000"
+        navigation_buttons = _build_navigation_buttons(
+            marked_back if screen.state is not None and len(marked_back.encode("utf-8")) <= 64 else back_callback,
+            back_label,
+        )
+        if media_index is None and exact_origin and source_view.get("kind") == "product":
+            media_index = source_view.get("media_index", 0)
+        if media_index is None:
+            media_index = 0
         
         # Get caption and translate it
         original_caption = product.get("caption") or "No description"
@@ -258,7 +269,7 @@ async def _show_product_media(update, context, product_id, screen):
         media_list = collect_product_media(product)
         if not media_list:
             logger.warning("Product %s has no deliverable media entries", product_id)
-            await screen.send_text(
+            await screen.render_text(
                 _build_media_unavailable_text(product, caption),
                 parse_mode=None,
                 reply_markup=_build_media_fallback_keyboard(
@@ -284,6 +295,35 @@ async def _show_product_media(update, context, product_id, screen):
         current_bot = (context.bot.username or "").lower()
         resolver = MediaResolver(context.bot, db)
         force_media_refresh = _is_multi_video_album(media_list) and bool(product_bot and current_bot and product_bot != current_bot)
+        if screen.state is not None:
+            # Only resolve the selected file, not an entire album. Each arrow
+            # updates the same message and keeps the original listing route.
+            index = max(0, min(media_index, total_media - 1))
+            screen.view["media_index"] = index
+            stock_status = str(product.get("stock_status") or "active").lower()
+            carousel = []
+            if total_media > 1:
+                carousel.append([
+                    InlineKeyboardButton("‹", callback_data=product_media_callback(product_id, back_callback, (index - 1) % total_media)),
+                    InlineKeyboardButton(f"{index + 1}/{total_media}", callback_data="noop"),
+                    InlineKeyboardButton("›", callback_data=product_media_callback(product_id, back_callback, (index + 1) % total_media)),
+                ])
+            buttons = carousel + navigation_buttons + _build_admin_action_buttons(product_id, user_id, stock_status)
+            result = await resolver.resolve_media_for_bot(product, current_bot, index)
+            if result.success and result.file_id:
+                # The caption and existing navigation controls share the media message.
+                contact = _build_dm_to_order_text(user_lang, await db.get_order_contact())
+                detail = _build_media_caption(caption, category_info, stock_status=stock_status)
+                if len(detail) + len(contact) + 2 <= 1024:
+                    detail += "\n\n" + contact
+                if await screen.render_media(result.file_id, media_list[index][1], detail, InlineKeyboardMarkup(buttons)):
+                    return
+            retry = [InlineKeyboardButton("Retry media", callback_data=product_media_callback(product_id, back_callback, index))]
+            await screen.render_text(
+                _build_media_unavailable_text(product, caption),
+                reply_markup=InlineKeyboardMarkup([retry] + buttons),
+            )
+            return
         resolution_results = await asyncio.gather(*[
             resolver.resolve_media_for_bot(product, current_bot, idx, force_rehydrate=force_media_refresh)
             for idx, _media in enumerate(media_list)
@@ -530,7 +570,8 @@ async def handle_product_callback(update: Update, context: ContextTypes.DEFAULT_
     
     if len(parts) >= 2 and parts[0] == "product":
         product_id = int(parts[1])
-        await show_product_media(update, context, product_id)
+        media_index = product_media_index(callback_data)
+        await show_product_media(update, context, product_id, media_index)
     else:
         await update.callback_query.answer("Invalid callback data", show_alert=True)
 

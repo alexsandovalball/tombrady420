@@ -378,6 +378,26 @@ async def safe_edit_message_text(
     except BadRequest as e:
         error_msg = str(e).lower()
         
+        # An existing media message cannot become plain text. Staff
+        # confirmations launched from a media screen use its caption instead.
+        # Other errors retain the existing text-edit handling.
+        if "no text in the message to edit" in error_msg and len(text.encode("utf-16-le")) // 2 <= 1024:
+            for mode in (parse_mode, None) if parse_mode else (None,):
+                try:
+                    return await bot.edit_message_caption(
+                        chat_id=chat_id, message_id=message_id,
+                        inline_message_id=inline_message_id, caption=text,
+                        parse_mode=mode, reply_markup=kwargs.get("reply_markup"),
+                    )
+                except BadRequest as caption_error:
+                    if "message is not modified" in str(caption_error).lower():
+                        return True
+                    if not _is_entity_parsing_error(str(caption_error)):
+                        break
+                except TelegramError:
+                    break
+            return None
+
         # Check if this is an entity parsing error
         if "can't find end of the entity" in error_msg or "can't parse entities" in error_msg:
             logger.warning(f"[Safe Send] Entity parsing error for edit_message_text, attempting fallback")

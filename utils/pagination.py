@@ -27,9 +27,24 @@ def product_page_callback(product_id, return_callback, render_token=None):
     return base + suffix
 
 
+def product_media_callback(product_id, return_callback, index):
+    base = product_page_callback(product_id, return_callback)
+    suffix = f"|a{index}"
+    return base + suffix if len((base + suffix).encode("utf-8")) <= 64 else f"product|{product_id}{suffix}"
+
+
+def product_media_index(data):
+    last = (data or "").split("|")[-1]
+    if last.startswith("a") and last[1:].isascii() and last[1:].isdigit() and len(last) <= 7:
+        return int(last[1:])
+    return None
+
+
 def product_return_route(data, product_id):
     """Decode only well-formed catalog/search routes, including old view messages."""
     parts = (data or "").split("|")
+    if product_media_index(data) is not None:
+        parts.pop()
     if len(parts) < 4 or parts[0] != "product" or parts[1] != str(product_id):
         return None
     compact = parts[2:]
