@@ -3817,7 +3817,7 @@ class Database:
         source_message_id: Optional[int] = None,
         file_type: Optional[str] = None,
     ) -> None:
-        """Persist a temporary admin-chat cache copy that must be deleted later."""
+        """Persist a temporary cache copy that must be deleted later (legacy field names)."""
         normalized_bot_username = self.normalize_bot_username(bot_username)
         if not normalized_bot_username or not admin_chat_id or not message_id:
             return
@@ -3865,7 +3865,7 @@ class Database:
         admin_chat_id: int,
         message_id: int,
     ) -> int:
-        """Remove one admin-chat cache cleanup entry after successful deletion."""
+        """Remove one cache cleanup entry after successful deletion."""
         normalized_bot_username = self.normalize_bot_username(bot_username)
         if not normalized_bot_username:
             return 0
@@ -7154,6 +7154,31 @@ class Database:
             )
             await db.commit()
 
+    async def set_media_cache_chat(self, chat_id: int) -> bool:
+        """Reserve a dedicated group, rejecting an existing enabled broadcast group."""
+        if not isinstance(chat_id, int) or chat_id >= 0 or chat_id == Config.CHANNEL_ID:
+            return False
+        async with self.get_connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                "SELECT 1 FROM broadcast_chats WHERE chat_id = ? AND enabled = 1 LIMIT 1",
+                (chat_id,),
+            ) as cursor:
+                if await cursor.fetchone():
+                    await db.rollback()
+                    return False
+            await db.execute(
+                """
+                INSERT INTO bot_settings (key, value, updated_at)
+                VALUES ('media_cache_chat_id', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (str(chat_id),),
+            )
+            await db.commit()
+            return True
+
     async def set_bot_settings(self, values: Dict[str, Any]) -> int:
         """Persist several settings in one transaction."""
         rows = [
@@ -7488,14 +7513,18 @@ class Database:
                 """
                 INSERT INTO broadcast_chats
                     (bot_username, chat_id, chat_type, title, enabled, added_at, updated_at, added_by_user_id)
-                VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+                SELECT ?, ?, ?, ?, 0, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM bot_settings
+                    WHERE key = 'media_cache_chat_id' AND value = CAST(? AS TEXT)
+                )
                 ON CONFLICT(bot_username, chat_id) DO UPDATE SET
                     chat_type       = excluded.chat_type,
                     title           = COALESCE(excluded.title, broadcast_chats.title),
                     updated_at      = excluded.updated_at,
                     added_by_user_id = COALESCE(broadcast_chats.added_by_user_id, excluded.added_by_user_id)
                 """,
-                (bot_username, chat_id, chat_type, title, now, now, added_by_user_id),
+                (bot_username, chat_id, chat_type, title, now, now, added_by_user_id, chat_id),
             )
             await db.commit()
         logger.debug(
@@ -7538,6 +7567,10 @@ class Database:
                     last_delivery_error = CASE WHEN ? = 1 THEN NULL ELSE last_delivery_error END,
                     updated_at = ?
                 WHERE bot_username = ? AND chat_id = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM bot_settings
+                    WHERE key = 'media_cache_chat_id' AND value = CAST(broadcast_chats.chat_id AS TEXT)
+                  )
                 """,
                 (1 if enabled else 0, 1 if enabled else 0, 1 if enabled else 0, 1 if enabled else 0, now, bot_username, chat_id),
             )
@@ -7629,6 +7662,10 @@ class Database:
                        added_at, updated_at, added_by_user_id
                 FROM broadcast_chats
                 WHERE bot_username = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM bot_settings
+                    WHERE key = 'media_cache_chat_id' AND value = CAST(broadcast_chats.chat_id AS TEXT)
+                  )
                 ORDER BY added_at ASC
                 """,
                 (bot_username,),
@@ -7648,6 +7685,10 @@ class Database:
                        added_at, updated_at, added_by_user_id
                 FROM broadcast_chats
                 WHERE bot_username = ? AND enabled = 1
+                  AND NOT EXISTS (
+                    SELECT 1 FROM bot_settings
+                    WHERE key = 'media_cache_chat_id' AND value = CAST(broadcast_chats.chat_id AS TEXT)
+                  )
                 ORDER BY added_at ASC
                 """,
                 (bot_username,),

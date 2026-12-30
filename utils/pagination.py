@@ -5,6 +5,54 @@ from typing import List, Dict, Any, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 
+def product_page_callback(product_id, return_callback, render_token=None):
+    """Keep the actual origin on a button when it fits Telegram's byte limit."""
+    base = f"product|{product_id}"
+    suffix = f"|{render_token}" if render_token else ""
+    parts = (return_callback or "").split("|")
+    if parts[0] == "menu" and len(parts) == 2:
+        compact = ["m", parts[1]]
+    elif parts[0] == "category" and len(parts) == 3:
+        compact = ["c", *parts[1:]]
+    elif parts[0] == "subcategory" and len(parts) == 4:
+        compact = ["s", *parts[1:]]
+    elif parts[:2] == ["page", "searchref"] and len(parts) == 4:
+        compact = ["q", *parts[2:]]
+    else:
+        compact = []
+    if compact:
+        candidate = base + "|" + "|".join(compact) + suffix
+        if len(candidate.encode("utf-8")) <= 64:
+            return candidate
+    return base + suffix
+
+
+def product_return_route(data, product_id):
+    """Decode only well-formed catalog/search routes, including old view messages."""
+    parts = (data or "").split("|")
+    if len(parts) < 4 or parts[0] != "product" or parts[1] != str(product_id):
+        return None
+    compact = parts[2:]
+    if compact[-1].startswith("r") and len(compact[-1]) in (5, 9):
+        compact = compact[:-1]
+    if not compact or not compact[-1].isascii() or not compact[-1].isdigit():
+        return None
+    if not 1 <= int(compact[-1]) <= 1_000_000:
+        return None
+    if compact[0] == "m" and len(compact) == 2:
+        route = ["menu", compact[-1]]
+    elif compact[0] == "c" and len(compact) == 3 and compact[1]:
+        route = ["category", *compact[1:]]
+    elif compact[0] == "s" and len(compact) == 4 and all(compact[1:3]):
+        route = ["subcategory", *compact[1:]]
+    elif compact[0] == "q" and len(compact) == 3 and len(compact[1]) == 16 and all(c in "0123456789abcdef" for c in compact[1]):
+        route = ["page", "searchref", *compact[1:]]
+    else:
+        return None
+    result = "|".join(route)
+    return result if len(result.encode("utf-8")) <= 64 else None
+
+
 def create_pagination_keyboard(
     products: List[Dict[str, Any]],
     page: int,
@@ -13,6 +61,8 @@ def create_pagination_keyboard(
     query: str = None,
     back_button_text: str = None,
     back_callback_data: str = None,
+    product_render_token: str = None,
+    product_return_callback: str = None,
 ) -> InlineKeyboardMarkup:
     """
     Create pagination keyboard with product buttons and navigation.
@@ -41,7 +91,7 @@ def create_pagination_keyboard(
         if str(product.get("stock_status") or "active").lower() == "out_of_stock":
             button_text = f"[SOLD OUT] {button_text}"
         
-        callback_data = f"product|{product['id']}"
+        callback_data = product_page_callback(product["id"], product_return_callback, product_render_token)
         keyboard.append([InlineKeyboardButton(button_text, callback_data=callback_data)])
     
     # Add pagination controls if more than 5 products

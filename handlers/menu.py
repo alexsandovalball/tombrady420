@@ -7,7 +7,7 @@ import time
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from database import Database
-from utils.pagination import create_pagination_keyboard
+from utils.pagination import product_page_callback
 from utils.helpers import is_admin, get_user_lang_async
 from utils.categories import (
     canonicalize_subcategory,
@@ -41,9 +41,9 @@ def _menu_callback(callback_data: str, render_token: str) -> str:
     return tagged if len(tagged) <= 64 else callback_data
 
 
-async def _update_menu_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, keyboard: InlineKeyboardMarkup):
+async def _update_menu_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, keyboard: InlineKeyboardMarkup, *, view=None):
     """Keep a single transient menu screen in private chats."""
-    return await show_navigation_text(update, context, text, reply_markup=keyboard)
+    return await show_navigation_text(update, context, text, reply_markup=keyboard, view=view)
 
 
 async def _get_cached_category_summary():
@@ -270,6 +270,9 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             all_products_text = get_catalog_ui_text("all_products", user_lang)
             title = f"📋 {all_products_text}"
 
+        if not products_page and total_products and page > math.ceil(total_products / per_page):
+            return await show_catalog_page(update, context, math.ceil(total_products / per_page), category, subcategory)
+
         if not products_page:
             context_str = 'subcategory' if subcategory else 'category' if category else 'catalog'
             text = get_catalog_ui_text("no_products_in_category", user_lang, context=context_str)
@@ -289,10 +292,14 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     )
                 ])
             elif category:
+                has_subcategories = bool(get_subcategories(category))
                 back_buttons.append([
                     InlineKeyboardButton(
-                        back_to_cats_text,
-                        callback_data=_menu_callback("categories", render_token),
+                        back_to_subcats_text if has_subcategories else back_to_cats_text,
+                        callback_data=_menu_callback(
+                            f"browse_category|{category}" if has_subcategories else "categories",
+                            render_token,
+                        ),
                     )
                 ])
             else:
@@ -345,6 +352,15 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         keyboard_buttons = []
         render_token = _new_menu_render_token()
 
+        # The route belongs to this successfully rendered screen, not a global
+        # "latest page" row shared by other bots or notification deep links.
+        if category and subcategory:
+            current_route = f"subcategory|{category}|{subcategory}|{page}"
+        elif category:
+            current_route = f"category|{category}|{page}"
+        else:
+            current_route = f"menu|{page}"
+
         # Add product buttons
         for product in products_page:
             caption = product.get("caption", "No caption") or "No caption"
@@ -354,9 +370,9 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             if str(product.get("stock_status") or "active").lower() == "out_of_stock":
                 button_text = f"[SOLD OUT] {button_text}"
 
-            callback_data = f"product|{product['id']}"
+            callback_data = product_page_callback(product["id"], current_route, render_token)
             keyboard_buttons.append([
-                InlineKeyboardButton(button_text, callback_data=_menu_callback(callback_data, render_token))
+                InlineKeyboardButton(button_text, callback_data=callback_data)
             ])
 
         # Add pagination controls
@@ -400,6 +416,10 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     callback_data=_menu_callback(f"browse_category|{category}", render_token),
                 )
             ])
+        elif category and get_subcategories(category):
+            keyboard_buttons.append([
+                InlineKeyboardButton(back_to_subcats_text, callback_data=_menu_callback(f"browse_category|{category}", render_token))
+            ])
         else:
             keyboard_buttons.append([
                 InlineKeyboardButton(back_to_cats_text, callback_data=_menu_callback("categories", render_token))
@@ -416,7 +436,9 @@ async def show_catalog_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
         text = f"{title}\n\n{showing_text}"
 
-        await _update_menu_message(update, context, text, keyboard)
+        await _update_menu_message(update, context, text, keyboard, view={
+            "kind": "listing", "token": render_token, "return_callback": current_route,
+        })
         logger.info(
             "Catalog page rendered user_id=%s category=%s subcategory=%s page=%s token=%s duration_ms=%.1f buttons=%d",
             user_id,

@@ -19,6 +19,7 @@ class NavigationScreen:
         data = getattr(context, "chat_data", None)
         if getattr(self.chat, "type", None) == "private" and data is not None:
             self.state = data.setdefault(_STATE_KEY, {"lock": asyncio.Lock(), "ids": ()})
+        self.view = None
         self.sent = []
         self.committed = False
 
@@ -60,6 +61,13 @@ class NavigationScreen:
                 self.sent.append(message_id)
         return messages
 
+    def source_view(self, update):
+        """Read route metadata only from the exact active callback message."""
+        message_id = getattr(getattr(update.callback_query, "message", None), "message_id", None)
+        if self.state is not None and message_id in self.state["ids"]:
+            return self.state.get("view") or {}
+        return {}
+
     async def finish(self, result, *, edited_id=None):
         """Publish the new screen before retiring only our own previous screen."""
         if result is None or result is False:
@@ -72,6 +80,7 @@ class NavigationScreen:
             if self.sent:
                 previous = self.state["ids"]
                 self.state["ids"] = tuple(dict.fromkeys(self.sent))
+                self.state["view"] = self.view
                 self.committed = True
                 await self._delete(mid for mid in previous if mid not in self.state["ids"])
         return result
@@ -84,9 +93,10 @@ class NavigationScreen:
         return await self.finish(result)
 
 
-async def show_navigation_text(update, context, text, *, reply_markup=None, parse_mode=None):
+async def show_navigation_text(update, context, text, *, reply_markup=None, parse_mode=None, view=None):
     """Edit the known text screen in place, or send then retire the old screen."""
     async with NavigationScreen(update, context) as screen:
+        screen.view = view
         if screen.state is None:
             result = await safe_update_message(update, context, text, reply_markup, parse_mode)
             if result is None and update.callback_query and screen.chat_id is not None:

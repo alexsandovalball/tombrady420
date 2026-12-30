@@ -22,6 +22,7 @@ from utils.helpers import is_admin, get_channel_id, get_channel_username, escape
 from utils.safe_send import safe_send_message, safe_edit_message_text
 from utils.search_console import describe_search_console_setup
 from utils.decorators import command_admin_required
+from utils.media_cache_destination import is_cache_group, get_media_cache_chat_id
 from middleware.rate_limiter import add_permanent_ip_block, remove_permanent_ip_block
 
 logger = logging.getLogger(__name__)
@@ -2283,6 +2284,35 @@ async def reinitbots_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # Broadcast management commands
 # ---------------------------------------------------------------------------
 
+@command_admin_required
+async def setmediacache_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reserve the chosen private group without editing any Render settings."""
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Run /setmediacache inside the dedicated private cache group.")
+        return
+    try:
+        verified = await context.bot.get_chat(chat.id)
+        if not is_cache_group(verified) or verified.id != chat.id:
+            await update.message.reply_text("Use a dedicated private group with no public username, not the source channel.")
+            return
+        member = await context.bot.get_chat_member(chat.id, update.effective_user.id)
+        if member.status not in ("creator", "administrator"):
+            await update.message.reply_text("Only a configured bot administrator who also administers this group can reserve it.")
+            return
+    except Exception:
+        await update.message.reply_text("Could not verify this group. Check bot membership and group permissions.")
+        return
+    if not await db.set_media_cache_chat(chat.id):
+        await update.message.reply_text("This group is not eligible: choose a separate group with broadcasts disabled.")
+        return
+    await update.message.reply_text(
+        "✅ Media cache group saved. Temporary copies will go here, not to administrator DMs. "
+        "All active bots must be members with permission to send media. "
+        "The group is excluded from catalog ingestion and broadcast destinations."
+    )
+
+
 async def enable_broadcasts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /enable_broadcasts – opt the current group/channel in for broadcasts.
 
@@ -2296,6 +2326,10 @@ async def enable_broadcasts_command(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text(
             "ℹ️ This command can only be used inside a group or channel."
         )
+        return
+
+    if await get_media_cache_chat_id(db) == chat.id:
+        await update.message.reply_text("This is the dedicated cache group. Broadcasts cannot be enabled here.")
         return
 
     bot_username = context.bot.username

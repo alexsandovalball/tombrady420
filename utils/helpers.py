@@ -16,6 +16,7 @@ from configs.config import Config
 from database import Database
 import emojis
 from utils.telegram_fetch import fetch_telegram_file
+from utils.media_cache_destination import resolve_media_cache_destination
 
 logger = logging.getLogger(__name__)
 
@@ -460,7 +461,7 @@ async def get_bot_specific_file_id(
     force_refresh: bool = False,
 ) -> Optional[str]:
     """
-    Get bot-specific file ID by forwarding a message from the source chat.
+    Get bot-specific file ID using the explicitly reserved cache group.
     This is necessary when a secondary bot needs to display media that was
     originally posted to a channel using a different bot.
     
@@ -673,16 +674,11 @@ async def get_bot_specific_file_id(
                 )
             # Fall through to re-fetch the file ID
     
-    # Cache miss - need to get bot-specific file ID by forwarding
-    admin_ids = get_admin_ids()
-    if not admin_ids:
-        logger.error(
-            f"[get_bot_specific_file_id] No admin IDs configured - cannot get bot-specific file ID. "
-            f"Bot: {bot_username}, Source: chat={source_chat_id}, msg={source_message_id}, type={file_type}"
-        )
+    # A cold cache miss may be resolved only in the explicitly reserved group.
+    # Never use a real administrator's direct chat as technical storage.
+    target_chat_id = await resolve_media_cache_destination(bot, _db, source_chat_id)
+    if target_chat_id is None:
         return None
-    
-    target_chat_id = admin_ids[0]
 
     async def _delete_admin_cache_record(message_id: int) -> None:
         await _call_db_optional(
@@ -711,7 +707,7 @@ async def get_bot_specific_file_id(
             error_msg = str(e).lower()
             if "message to delete not found" in error_msg:
                 await _delete_admin_cache_record(message_id)
-                logger.debug("[get_bot_specific_file_id] Forwarded admin-chat copy already gone")
+                logger.debug("[get_bot_specific_file_id] Forwarded cache-group copy already gone")
                 return True, None
             return False, e
         except Exception as e:
@@ -723,7 +719,7 @@ async def get_bot_specific_file_id(
             await asyncio.sleep(delay_seconds)
             deleted, error = await _attempt_delete_message(message_id)
             if deleted:
-                logger.debug("[get_bot_specific_file_id] Deleted forwarded message from admin chat during background retry")
+                logger.debug("[get_bot_specific_file_id] Deleted forwarded message from cache group during background retry")
                 return
             last_error = error
             if isinstance(error, RetryAfter):
@@ -738,12 +734,12 @@ async def get_bot_specific_file_id(
     async def _delete_forwarded_message(forwarded_message) -> None:
         message_id = getattr(forwarded_message, "message_id", None)
         if not message_id:
-            logger.warning("[get_bot_specific_file_id] Forwarded message had no message_id; cannot delete admin-chat copy")
+            logger.warning("[get_bot_specific_file_id] Forwarded message had no message_id; cannot delete cache-group copy")
             return
         last_error = None
         deleted, error = await _attempt_delete_message(message_id)
         if deleted:
-            logger.debug("[get_bot_specific_file_id] Deleted forwarded message from admin chat")
+            logger.debug("[get_bot_specific_file_id] Deleted forwarded message from cache group")
             return
 
         last_error = error
@@ -756,7 +752,7 @@ async def get_bot_specific_file_id(
                     deleted, retry_error = await _attempt_delete_message(message_id)
                     if not deleted:
                         raise retry_error or e
-                    logger.debug("[get_bot_specific_file_id] Deleted forwarded message from admin chat after retry")
+                    logger.debug("[get_bot_specific_file_id] Deleted forwarded message from cache group after retry")
                     return
                 except Exception as retry_exc:
                     last_error = retry_exc
@@ -774,7 +770,7 @@ async def get_bot_specific_file_id(
     logger.debug(
         f"[get_bot_specific_file_id] Attempting to get bot-specific file ID: "
         f"bot={bot_username}, source_chat={source_chat_id}, source_msg={source_message_id}, "
-        f"file_type={file_type}, file_index={file_index}, target_admin={target_chat_id}"
+        f"file_type={file_type}, file_index={file_index}, target_cache_group={target_chat_id}"
     )
     
     forwarded = None
@@ -783,12 +779,13 @@ async def get_bot_specific_file_id(
         forwarded = await bot.forward_message(
             chat_id=target_chat_id,
             from_chat_id=source_chat_id,
-            message_id=source_message_id
+            message_id=source_message_id,
+            disable_notification=True,
         )
         
         logger.debug(
             f"[get_bot_specific_file_id] Successfully forwarded message {source_message_id} "
-            f"from chat {source_chat_id} to admin {target_chat_id}"
+            f"from chat {source_chat_id} to cache group {target_chat_id}"
         )
 
         await _call_db_optional(
@@ -871,48 +868,25 @@ async def get_bot_specific_file_id(
                 f"msg={source_message_id}. The message may have forwarding restrictions. Error: {e}"
             )
         elif "chat not found" in error_msg:
-            logger.error(
-                f"[get_bot_specific_file_id] Source chat not found: chat={source_chat_id}. "
-                f"The bot may have lost access to the channel. Error: {e}"
+            logger.warning(
+                "Media refresh unavailable: source or cache group inaccessible; retaining existing mappings"
             )
-            if canonical:
-                await _db.invalidate_bot_media_file_id(bot_identifier, canonical["file_unique_id"])
-            clear_origin = getattr(_db, "clear_bot_file_id_cache_for_origin", None)
-            if clear_origin is not None and inspect.iscoroutinefunction(clear_origin):
-                try:
-                    await clear_origin(source_chat_id, source_message_id)
-                except Exception as purge_exc:
-                    logger.debug(
-                        "[get_bot_specific_file_id] Failed to purge origin cache after chat not found: %s",
-                        purge_exc,
-                    )
         else:
             logger.error(
                 f"[get_bot_specific_file_id] BadRequest error forwarding message: "
                 f"source_chat={source_chat_id}, source_msg={source_message_id}, "
-                f"target_admin={target_chat_id}, bot={bot_username}. Error: {e}"
+                f"target_cache_group={target_chat_id}, bot={bot_username}. Error: {e}"
             )
         return None
             
-    except Forbidden as e:
-        error_msg = str(e)
-        if "can't initiate conversation" in error_msg.lower() or "bot was blocked" in error_msg.lower():
-            logger.warning(
-                f"[get_bot_specific_file_id] Cannot initiate conversation with admin {target_chat_id}. "
-                f"SOLUTION: Admin needs to start a conversation with bot {bot_username} by sending /start. "
-                f"This is required for secondary bots to cache media file IDs. Error: {e}"
-            )
-        else:
-            logger.error(
-                f"[get_bot_specific_file_id] Forbidden error: source_chat={source_chat_id}, "
-                f"source_msg={source_message_id}, target_admin={target_chat_id}, bot={bot_username}. Error: {e}"
-            )
+    except Forbidden:
+        logger.warning("Media refresh forbidden; check source and cache group permissions")
         return None
     
     except TelegramError as e:
         logger.error(
             f"[get_bot_specific_file_id] Telegram API error: source_chat={source_chat_id}, "
-            f"source_msg={source_message_id}, target_admin={target_chat_id}, "
+            f"source_msg={source_message_id}, target_cache_group={target_chat_id}, "
             f"bot={bot_username}, file_type={file_type}. Error: {e}"
         )
         return None
@@ -920,7 +894,7 @@ async def get_bot_specific_file_id(
     except Exception as e:
         logger.error(
             f"[get_bot_specific_file_id] Unexpected error: source_chat={source_chat_id}, "
-            f"source_msg={source_message_id}, target_admin={target_chat_id}, "
+            f"source_msg={source_message_id}, target_cache_group={target_chat_id}, "
             f"bot={bot_username}, file_type={file_type}. Error: {e}",
             exc_info=True
         )
@@ -965,7 +939,7 @@ def register_bot_handlers(
         setcontact_command, setlink_command, clearcache_command,
         botusers_command, prunebots_command, reinitbots_command,
         adminstatus_command,
-        seostatus_command,
+        seostatus_command, setmediacache_command,
         enable_broadcasts_command, disable_broadcasts_command, list_broadcasts_command,
     )
     from handlers.broadcast import my_chat_member_handler
@@ -992,6 +966,7 @@ def register_bot_handlers(
     application.add_handler(CommandHandler("setcontact", setcontact_command))
     application.add_handler(CommandHandler("setlink", setlink_command))
     application.add_handler(CommandHandler("clearcache", clearcache_command))
+    application.add_handler(CommandHandler("setmediacache", setmediacache_command))
     application.add_handler(CommandHandler("enable_broadcasts", enable_broadcasts_command))
     application.add_handler(CommandHandler("disable_broadcasts", disable_broadcasts_command))
     application.add_handler(CommandHandler("list_broadcasts", list_broadcasts_command))

@@ -9,7 +9,7 @@ from database import Database
 from utils.helpers import send_media_message, is_admin, get_user_lang_async
 from utils.navigation_screen import NavigationScreen
 from utils.media_resolver import MediaResolver, collect_product_media
-from utils.pagination import paginate_items
+from utils.pagination import product_return_route
 from utils.categories import canonicalize_subcategory, format_category_info, get_catalog_ui_text
 from translations.translator import translate_text_async
 
@@ -184,10 +184,19 @@ async def _show_product_media(update, context, product_id, screen):
         back_to_catalog_label = get_catalog_ui_text("button_back_to_categories", user_lang)
         back_to_subcategory_label = get_catalog_ui_text("button_back_to_subcategories", user_lang)
 
-        # The product taxonomy is authoritative. Products can be opened from
-        # notifications, inline results, deep links, or stale messages where
-        # the user's latest pagination state is unrelated or unavailable.
-        # Only legacy products without taxonomy should use chat state.
+        # An exact route from the active screen takes precedence over taxonomy.
+        # An untracked notification/deep link has no verified originating page.
+        source_view = screen.source_view(update)
+        callback_parts = (getattr(update.callback_query, "data", "") or "").split("|")
+        exact_origin = (
+            source_view.get("kind") == "listing"
+            and len(callback_parts) >= 3
+            and callback_parts[0] == "product"
+            and callback_parts[-1] == source_view.get("token")
+        ) or (
+            source_view.get("kind") == "product"
+            and source_view.get("product_id") == product_id
+        )
         product_category = str(product.get("category") or "").strip()
         product_subcategory = str(product.get("subcategory") or "").strip()
         if product_category and product_subcategory:
@@ -201,31 +210,22 @@ async def _show_product_media(update, context, product_id, screen):
         elif product_category:
             back_callback = f"category|{product_category}|1"
             back_label = back_to_catalog_label
-        else:
-            # Preserve a useful fallback for old products that predate stored
-            # category metadata.
-            latest_state = await db.get_latest_pagination_state(user_id)
-            if latest_state and "state_type" in latest_state and "page" in latest_state:
-                state_type = latest_state["state_type"]
-                page = latest_state["page"]
-                query = latest_state.get("query", "")
+        # The compact route on a listing button also survives process restarts.
+        # Active view state is needed only for long origins and full search text.
+        route = product_return_route(getattr(update.callback_query, "data", None), product_id)
+        search_query = None
+        if exact_origin:
+            route = source_view.get("return_callback") or route
+            search_query = source_view.get("search_query")
+        if route and len(route.encode("utf-8")) <= 64:
+            back_callback = route
+            back_label = get_catalog_ui_text("button_back", user_lang)
 
-                if state_type.startswith("subcategory_"):
-                    parts = state_type.split("_", 2)
-                    if len(parts) >= 3:
-                        back_callback = f"subcategory|{parts[1]}|{parts[2]}|{page}"
-                        back_label = back_to_subcategory_label
-                elif state_type.startswith("category_"):
-                    parts = state_type.split("_", 1)
-                    if len(parts) >= 2:
-                        back_callback = f"category|{parts[1]}|{page}"
-                elif state_type == "search" and query:
-                    safe_query = query.replace("|", "_PIPE_")[:48]
-                    back_callback = f"page|search|{safe_query}|{page}"
-                    back_label = "🔙 Back to search results"
-                elif state_type == "catalog":
-                    back_callback = f"menu|{page}"
-
+        # Commit the route only after this media screen successfully renders.
+        screen.view = {
+            "kind": "product", "product_id": product_id,
+            "return_callback": back_callback, "search_query": search_query,
+        }
         navigation_buttons = _build_navigation_buttons(back_callback, back_label)
         
         # Get caption and translate it

@@ -14,6 +14,7 @@ from typing import Optional
 from telegram import Update, ChatMemberUpdated, ChatMember
 from telegram.ext import ContextTypes
 from database import Database
+from utils.media_cache_destination import get_media_cache_chat_id
 
 logger = logging.getLogger(__name__)
 db = Database()
@@ -61,6 +62,10 @@ async def my_chat_member_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     # Skip private chats – broadcasts are only meaningful in groups/channels
     if chat_type == "private":
+        return
+    if await get_media_cache_chat_id(db) == chat_id:
+        # Reservation remains even if one bot leaves: never divert refreshes
+        # elsewhere or opt this group into broadcast delivery.
         return
 
     if new_status in _REMOVED_STATUSES:

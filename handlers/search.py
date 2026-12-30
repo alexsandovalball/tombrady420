@@ -2,6 +2,8 @@
 Search handlers.
 """
 import logging
+import hashlib
+import secrets
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, MessageHandler, filters
 from database import Database
@@ -9,7 +11,7 @@ from utils.pagination import create_pagination_keyboard, paginate_items
 from utils.fuzzy_search import rank_products_for_query
 from translations.translator import get_translated_string_async
 from utils.safe_send import handle_handler_error
-from utils.navigation_screen import show_navigation_text
+from utils.navigation_screen import show_navigation_text, NavigationScreen
 from utils.helpers import get_user_lang_async
 
 logger = logging.getLogger(__name__)
@@ -17,6 +19,23 @@ db = Database()
 
 _BOT_SEARCH_SCORE_CUTOFF = 70
 _BOT_SEARCH_MAX_RESULTS = 100
+
+
+def search_reference(query: str) -> str:
+    return hashlib.sha256(query.encode("utf-8")).hexdigest()[:16]
+
+
+async def handle_search_reference(update, context, reference: str, page: int):
+    """Resolve an exact query from the current view, or its existing saved record."""
+    async with NavigationScreen(update, context) as screen:
+        original = screen.source_view(update).get("search_query")
+    if not isinstance(original, str) or search_reference(original) != reference:
+        saved = await db.get_last_search(update.effective_user.id)
+        original = (saved or {}).get("query")
+    if not isinstance(original, str) or search_reference(original) != reference:
+        await update.callback_query.answer("Search expired. Please enter your search again.", show_alert=True)
+        return
+    await handle_search_pagination(update, context, original, page, encoded_query=False)
 
 
 async def _catalog_back_keyboard(user_lang: str) -> InlineKeyboardMarkup:
@@ -98,19 +117,24 @@ async def show_search_results(
 
         # Paginate results
         products_page, total_pages = paginate_items(matched_products, page, per_page=5)
+        page = max(1, min(page, total_pages))
 
         # Save pagination state
         await db.save_pagination_state(user_id, "search", query, page)
         await db.save_last_search(user_id, query, page)
 
-        # Create keyboard (use safe query for callback data)
-        safe_query = query.replace("|", "_PIPE_")
+        # Use a short reference rather than truncating a query or exceeding
+        # Telegram's 64-byte callback limit (especially with non-ASCII text).
+        reference = search_reference(query)
+        render_token = "r" + secrets.token_hex(4)
         keyboard = create_pagination_keyboard(
             products_page,
             page,
             total_pages,
-            "search",
-            query=safe_query,
+            "searchref",
+            query=reference,
+            product_render_token=render_token,
+            product_return_callback=f"page|searchref|{reference}|{page}",
             back_button_text=await get_translated_string_async("button_back_to_categories", user_lang),
             back_callback_data="categories",
         )
@@ -120,7 +144,10 @@ async def show_search_results(
         text += f"\nShowing {len(products_page)} on this page"
 
         # Replace the previous navigation screen.
-        await show_navigation_text(update, context, text, reply_markup=keyboard, parse_mode="Markdown")
+        await show_navigation_text(update, context, text, reply_markup=keyboard, parse_mode="Markdown", view={
+            "kind": "listing", "token": render_token, "search_query": query,
+            "return_callback": f"page|searchref|{reference}|{page}",
+        })
 
     except Exception as e:
         await handle_handler_error(update, user_id, e, "Error showing search results", logger)
@@ -130,12 +157,13 @@ async def handle_search_pagination(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     query: str,
-    page: int
+    page: int,
+    *, encoded_query: bool = True
 ):
     """Handle search pagination callback."""
     try:
         # Restore pipe characters in query
-        original_query = query.replace("_PIPE_", "|")
+        original_query = query.replace("_PIPE_", "|") if encoded_query else query
         
         # Get all products and re-run search
         all_products = await db.get_all_products_for_search()

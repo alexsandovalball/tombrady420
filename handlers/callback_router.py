@@ -72,7 +72,7 @@ def _schedule_media_warm_for_current_bots(product_id: int, *, max_bots: int = 10
 
 # Maximum allowed length for callback_data (Telegram's hard limit is 64 bytes)
 _MAX_CALLBACK_DATA_LEN = 64
-_RENDER_TOKEN_RE = re.compile(r"^r[0-9a-f]{4}$", re.IGNORECASE)
+_RENDER_TOKEN_RE = re.compile(r"^r(?:[0-9a-f]{4}|[0-9a-f]{8})$", re.IGNORECASE)
 _RENDER_TOKEN_PREFIXES = {
     "noop",
     "categories",
@@ -324,6 +324,9 @@ async def _handle_page(update, context, query, user_id, parts):
         if state_type == "search":
             from handlers.search import handle_search_pagination
             await handle_search_pagination(update, context, search_query, page)
+        elif state_type == "searchref":
+            from handlers.search import handle_search_reference
+            await handle_search_reference(update, context, search_query, page)
         else:
             await query.answer("Invalid pagination", show_alert=True)
     else:
@@ -1455,7 +1458,7 @@ async def route_callback(
     try:
         if is_admin(user_id) and prefix not in {
             "noop", "categories", "category", "browse_category", "subcategory",
-            "page", "menu", "product", "setlang", "setlang_start",
+            "page", "menu", "product", "stock", "setlang", "setlang_start",
             "open_language_settings", "toggle_notifications", "confirm_unsubscribe",
             "cancel_unsubscribe", "unsubscribe_notifications",
         }:
