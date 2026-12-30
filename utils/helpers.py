@@ -422,7 +422,7 @@ async def send_media_message(
             fallback_text = caption or 'Media'
             fallback_text += f"\n\n{emojis.WARNING} Media temporarily unavailable."
             
-            await safe_send_message(
+            result = await safe_send_message(
                 context.bot,
                 chat_id,
                 text=fallback_text,
@@ -430,6 +430,8 @@ async def send_media_message(
                 reply_markup=reply_markup
             )
             
+        return result
+
     except Exception as e:
         logger.error(f"Error sending media message: {e}")
         
@@ -438,7 +440,7 @@ async def send_media_message(
         fallback_text += f"\n\n{emojis.WARNING} Error displaying media."
         
         try:
-            await safe_send_message(
+            return await safe_send_message(
                 context.bot,
                 chat_id,
                 text=fallback_text,

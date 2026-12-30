@@ -9,7 +9,7 @@ from database import Database
 from translations.language_config import LANGUAGE_DISPLAY, is_valid_language, DEFAULT_LANGUAGE
 from translations.translator import get_translated_string_async
 from utils.helpers import is_admin, get_user_display_name, ADMIN_COMMANDS_FALLBACK, escape_markdown_v1, get_user_lang_async
-from utils.safe_send import safe_send_message, safe_edit_message_text
+from utils.navigation_screen import show_navigation_text
 from utils.access_control import is_user_blocked_cached
 from utils.webapp_buttons import build_welcome_keyboard
 
@@ -62,7 +62,7 @@ async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     message_text += f"\n\n{current_lang_text}"
 
-    await update.message.reply_text(
+    await show_navigation_text(update, context,
         message_text,
         reply_markup=keyboard,
         parse_mode="Markdown"
@@ -93,12 +93,6 @@ async def handle_language_callback(update: Update, context: ContextTypes.DEFAULT
     
     await query.answer(confirmation, show_alert=True)
     
-    # Delete the language selection message
-    try:
-        await query.delete_message()
-    except:
-        pass
-    
     # Show welcome message in the new language (return to start page)
     user = update.effective_user
     
@@ -125,10 +119,8 @@ async def handle_language_callback(update: Update, context: ContextTypes.DEFAULT
     
     keyboard = await build_welcome_keyboard(lang_code, is_subscribed=is_subscribed)
     
-    await safe_send_message(
-        context.bot,
-        chat_id=update.effective_chat.id,
-        text=welcome_text,
+    await show_navigation_text(
+        update, context, welcome_text,
         reply_markup=keyboard,
         parse_mode="HTML"
     )

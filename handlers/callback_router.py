@@ -49,7 +49,8 @@ from utils.decorators import admin_required
 from utils.helpers import is_admin, get_user_display_name, escape_markdown_v1
 from utils.media_warmer import schedule_product_media_warm
 from utils.notification_manager import get_notification_service
-from utils.safe_send import safe_send_message, safe_edit_message_text
+from utils.safe_send import safe_edit_message_text
+from utils.navigation_screen import show_navigation_text, preserve_navigation_message
 from utils.webapp_buttons import build_welcome_keyboard
 import emojis
 
@@ -141,24 +142,9 @@ async def _handle_open_language_settings(update, context, query, user_id, parts)
         "current_language", current_lang, language=current_lang_name
     )
     message_text += f"\n\n{current_lang_text}"
-    message = query.message
-    if message.photo or message.video or message.document or message.animation or message.audio:
-        await safe_send_message(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text=message_text,
-            reply_markup=keyboard,
-            parse_mode="Markdown",
-        )
-    else:
-        await safe_edit_message_text(
-            context.bot,
-            chat_id=query.message.chat_id,
-            message_id=query.message.message_id,
-            text=message_text,
-            reply_markup=keyboard,
-            parse_mode="Markdown",
-        )
+    await show_navigation_text(
+        update, context, message_text, reply_markup=keyboard, parse_mode="Markdown"
+    )
     logger.info(f"User {user_id} opened language settings from start page (current: {current_lang})")
 
 
@@ -182,7 +168,6 @@ async def _handle_setlang_start(update, context, query, user_id, parts):
         if is_valid_language(lang_code):
             await db.set_user_language(user_id, lang_code)
             await query.answer()
-            await query.delete_message()
             is_subscribed = await db.is_user_subscribed(user_id)
             display_name = get_user_display_name(update.effective_user, escaped=True)
             order_contact = await db.get_order_contact()
@@ -191,10 +176,8 @@ async def _handle_setlang_start(update, context, query, user_id, parts):
                 "welcome_with_contact", lang_code, name=display_name, contact=escaped_contact
             )
             keyboard = await build_welcome_keyboard(lang_code, is_subscribed=is_subscribed)
-            await safe_send_message(
-                context.bot,
-                chat_id=update.effective_chat.id,
-                text=welcome_text,
+            await show_navigation_text(
+                update, context, welcome_text,
                 reply_markup=keyboard,
                 parse_mode="Markdown",
             )
@@ -1470,6 +1453,13 @@ async def route_callback(
         answered = await _safe_query_answer(query)
 
     try:
+        if is_admin(user_id) and prefix not in {
+            "noop", "categories", "category", "browse_category", "subcategory",
+            "page", "menu", "product", "setlang", "setlang_start",
+            "open_language_settings", "toggle_notifications", "confirm_unsubscribe",
+            "cancel_unsubscribe", "unsubscribe_notifications",
+        }:
+            await preserve_navigation_message(update, context)
         await handler(update, context, query, user_id, handler_parts)
     except ValueError as e:
         logger.error(f"Invalid callback data format: {callback_data}, error: {e}")

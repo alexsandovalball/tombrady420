@@ -11,6 +11,7 @@ from translations.translator import get_translated_string_async
 from translations.language_config import LANGUAGE_DISPLAY, DEFAULT_LANGUAGE
 from utils.helpers import is_admin, get_user_display_name, ADMIN_COMMANDS_FALLBACK, escape_markdown_v1, get_bot_username, get_user_lang_async
 from utils.access_control import is_user_blocked_cached, track_user_debounced
+from utils.navigation_screen import show_navigation_text
 from utils.webapp_buttons import build_catalog_keyboard, build_welcome_keyboard
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ async def _handle_product_deeplink(
         product_id = int(payload[len("product_"):])
     except (ValueError, IndexError):
         user_lang = await get_user_lang_async(update.effective_user.id)
-        await update.message.reply_text(
+        await show_navigation_text(update, context,
             "❌ Invalid product link.",
             reply_markup=await _catalog_keyboard(user_lang),
         )
@@ -44,7 +45,7 @@ async def _handle_product_deeplink(
     if not product:
         user_lang = await get_user_lang_async(update.effective_user.id)
         text = await get_translated_string_async("deeplink_product_not_found", user_lang)
-        await update.message.reply_text(
+        await show_navigation_text(update, context,
             text,
             reply_markup=await _catalog_keyboard(user_lang),
         )
@@ -67,7 +68,7 @@ async def _handle_inline_help(
         user_lang,
         bot_username=bot_username,
     )
-    await update.message.reply_text(
+    await show_navigation_text(update, context,
         text,
         reply_markup=await _catalog_keyboard(user_lang),
         parse_mode="Markdown",
@@ -160,7 +161,7 @@ async def show_language_selection(update: Update, context: ContextTypes.DEFAULT_
     welcome_text += "🌐 **Select Your Language / Choisissez votre langue / Wählen Sie Ihre Sprache**\n\n"
     welcome_text += "Please select your preferred language to continue:"
     
-    await update.message.reply_text(
+    await show_navigation_text(update, context,
         welcome_text,
         reply_markup=keyboard,
         parse_mode="Markdown"
@@ -206,7 +207,7 @@ async def show_welcome_message(update: Update, context: ContextTypes.DEFAULT_TYP
     # Build keyboard based on subscription status
     keyboard = await build_welcome_keyboard(user_lang, is_subscribed=is_subscribed)
 
-    await update.message.reply_text(
+    await show_navigation_text(update, context,
         welcome_text,
         reply_markup=keyboard,
         parse_mode="HTML"

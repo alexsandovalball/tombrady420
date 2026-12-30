@@ -7,7 +7,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMe
 from telegram.ext import ContextTypes
 from database import Database
 from utils.helpers import send_media_message, is_admin, get_user_lang_async
-from utils.safe_send import safe_send_message
+from utils.navigation_screen import NavigationScreen
 from utils.media_resolver import MediaResolver, collect_product_media
 from utils.pagination import paginate_items
 from utils.categories import canonicalize_subcategory, format_category_info, get_catalog_ui_text
@@ -158,7 +158,12 @@ def _build_media_fallback_keyboard(
 
 
 async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int):
-    """Show all product media at once (as media group if multiple files)."""
+    """Keep all media for the active view together; retire it on navigation."""
+    async with NavigationScreen(update, context) as screen:
+        await _show_product_media(update, context, product_id, screen)
+
+
+async def _show_product_media(update, context, product_id, screen):
     loading_action_task: asyncio.Task | None = None
     try:
         product = await db.get_product(product_id)
@@ -253,10 +258,8 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
         media_list = collect_product_media(product)
         if not media_list:
             logger.warning("Product %s has no deliverable media entries", product_id)
-            await safe_send_message(
-                context.bot,
-                update.effective_chat.id,
-                text=_build_media_unavailable_text(product, caption),
+            await screen.send_text(
+                _build_media_unavailable_text(product, caption),
                 parse_mode=None,
                 reply_markup=_build_media_fallback_keyboard(
                     product_id,
@@ -329,10 +332,8 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 },
             )
             if not resolved_media_list:
-                await safe_send_message(
-                    context.bot,
-                    update.effective_chat.id,
-                    text=_build_media_unavailable_text(product, caption),
+                await screen.send_text(
+                    _build_media_unavailable_text(product, caption),
                     parse_mode=None,
                     reply_markup=_build_media_fallback_keyboard(
                         product_id,
@@ -384,14 +385,14 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
             for idx, (file_id, file_type) in enumerate(media_list):
                 item_caption = full_caption if idx == 0 else None
                 try:
-                    await send_media_message(
+                    screen.record(await send_media_message(
                         context,
                         update.effective_chat.id,
                         file_id,
                         file_type,
                         caption=item_caption,
                         reply_markup=None
-                    )
+                    ))
                 except Exception as send_error:
                     logger.error(f"Failed to send media {idx + 1}/{total_media}: {send_error}", exc_info=True)
 
@@ -399,14 +400,14 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
         if len(media_list) == 1:
             # Single media - send with caption
             file_id, file_type = media_list[0]
-            await send_media_message(
+            screen.record(await send_media_message(
                 context,
                 update.effective_chat.id,
                 file_id,
                 file_type,
                 caption=full_caption,
                 reply_markup=None
-            )
+            ))
         else:
             # Multiple media - send as media group
             try:
@@ -450,6 +451,7 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
                         chat_id=update.effective_chat.id,
                         media=media_group
                     )
+                    screen.record(sent)
                     sent_count = len(sent or [])
                     logger.info(
                         f"show_product_media: product_id={product_id}, "
@@ -476,14 +478,14 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 
                 # Send unsupported media types individually
                 for file_id, file_type, item_caption in unsupported_media:
-                    await send_media_message(
+                    screen.record(await send_media_message(
                         context,
                         update.effective_chat.id,
                         file_id,
                         file_type,
                         caption=item_caption,
                         reply_markup=None
-                    )
+                    ))
                     
             except Exception as e:
                 logger.exception(f"Error sending media group: {e}")
@@ -501,10 +503,8 @@ async def show_product_media(update: Update, context: ContextTypes.DEFAULT_TYPE,
             dm_message = f"Sold out for now. Ask about restock.\n\n{dm_message}"
         
         # Send DM message with keyboard separately
-        await safe_send_message(
-            context.bot,
-            update.effective_chat.id,
-            text=dm_message,
+        await screen.send_text(
+            dm_message,
             parse_mode=None,
             reply_markup=keyboard
         )

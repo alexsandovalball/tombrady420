@@ -1,16 +1,14 @@
 """
 Menu and catalog handlers.
 """
-import asyncio
 import logging
 import math
 import time
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
-from telegram.error import TelegramError
 from database import Database
 from utils.pagination import create_pagination_keyboard
-from utils.helpers import is_admin, get_user_lang_async, is_media_message
+from utils.helpers import is_admin, get_user_lang_async
 from utils.categories import (
     canonicalize_subcategory,
     get_all_categories,
@@ -21,7 +19,8 @@ from utils.categories import (
     CATEGORIES,
     EXCLUDED_FROM_ALL_PRODUCTS,
 )
-from utils.safe_send import safe_edit_message_text, safe_update_message, safe_send_message, handle_handler_error
+from utils.safe_send import handle_handler_error
+from utils.navigation_screen import show_navigation_text
 from utils.access_control import is_user_blocked_cached
 
 logger = logging.getLogger(__name__)
@@ -42,97 +41,9 @@ def _menu_callback(callback_data: str, render_token: str) -> str:
     return tagged if len(tagged) <= 64 else callback_data
 
 
-async def _delete_old_menu_message(bot, chat_id: int, message_id: int) -> None:
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except TelegramError as exc:
-        logger.debug(
-            "Could not delete superseded menu message chat_id=%s message_id=%s: %s",
-            chat_id,
-            message_id,
-            exc,
-        )
-
-
 async def _update_menu_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, keyboard: InlineKeyboardMarkup):
-    """Update a menu message, falling back to a fresh send if Telegram refuses the edit."""
-    user_id = getattr(update.effective_user, "id", None)
-    chat_id = getattr(update.effective_chat, "id", None)
-    callback_data = None
-    message_id = None
-    message_has_media = False
-    operation = "send_command_reply"
-    should_send_fresh = False
-
-    if update.callback_query:
-        query = update.callback_query
-        callback_data = query.data
-        message_id = getattr(query.message, "message_id", None)
-        message_has_media = is_media_message(query.message)
-        should_send_fresh = message_has_media
-        if message_has_media:
-            operation = "send_after_media_callback"
-        else:
-            operation = "edit_callback_message"
-
-    started = time.monotonic()
-    if should_send_fresh and update.callback_query and update.effective_chat:
-        result = await safe_send_message(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text=text,
-            reply_markup=keyboard,
-            parse_mode=None,
-        )
-    else:
-        result = await safe_update_message(update, context, text, reply_markup=keyboard, parse_mode=None)
-    api_ms = (time.monotonic() - started) * 1000
-    logger.info(
-        "Menu Telegram update user_id=%s chat_id=%s operation=%s callback_data=%r message_id=%s api_ms=%.1f result=%s result_message_id=%s",
-        user_id,
-        chat_id,
-        operation,
-        callback_data,
-        message_id,
-        api_ms,
-        "ok" if result is not None else "none",
-        getattr(result, "message_id", None),
-    )
-    if result is not None:
-        return result
-
-    if update.callback_query and update.effective_chat:
-        logger.warning(
-            "Menu update returned no message; sending fresh menu fallback user_id=%s chat_id=%s callback_data=%r message_id=%s",
-            user_id,
-            chat_id,
-            callback_data,
-            message_id,
-        )
-        fallback_started = time.monotonic()
-        fallback_result = await safe_send_message(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text=text,
-            reply_markup=keyboard,
-            parse_mode=None,
-        )
-        logger.info(
-            "Menu Telegram fallback user_id=%s chat_id=%s callback_data=%r api_ms=%.1f result=%s result_message_id=%s",
-            user_id,
-            chat_id,
-            callback_data,
-            (time.monotonic() - fallback_started) * 1000,
-            "ok" if fallback_result is not None else "none",
-            getattr(fallback_result, "message_id", None),
-        )
-        if fallback_result is not None and message_id and not message_has_media:
-            asyncio.create_task(
-                _delete_old_menu_message(context.bot, update.callback_query.message.chat_id, message_id)
-            )
-        return fallback_result
-
-    return result
+    """Keep a single transient menu screen in private chats."""
+    return await show_navigation_text(update, context, text, reply_markup=keyboard)
 
 
 async def _get_cached_category_summary():

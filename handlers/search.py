@@ -8,7 +8,8 @@ from database import Database
 from utils.pagination import create_pagination_keyboard, paginate_items
 from utils.fuzzy_search import rank_products_for_query
 from translations.translator import get_translated_string_async
-from utils.safe_send import safe_update_message, handle_handler_error
+from utils.safe_send import handle_handler_error
+from utils.navigation_screen import show_navigation_text
 from utils.helpers import get_user_lang_async
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not query or len(query) < 2:
         search_min_chars_text = await get_translated_string_async("search_min_chars", user_lang)
-        await update.message.reply_text(
+        await show_navigation_text(update, context,
             search_min_chars_text,
             reply_markup=await _catalog_back_keyboard(user_lang),
         )
@@ -56,7 +57,7 @@ async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not all_products:
             catalog_empty_text = await get_translated_string_async("catalog_empty", user_lang)
-            await update.message.reply_text(
+            await show_navigation_text(update, context,
                 catalog_empty_text,
                 reply_markup=await _catalog_back_keyboard(user_lang),
             )
@@ -68,7 +69,7 @@ async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not matched_products:
             no_products_found_text = await get_translated_string_async("no_products_found", user_lang, query=query)
-            await update.message.reply_text(
+            await show_navigation_text(update, context,
                 no_products_found_text,
                 reply_markup=await _catalog_back_keyboard(user_lang),
             )
@@ -118,8 +119,8 @@ async def show_search_results(
         text = await get_translated_string_async("search_results", user_lang, count=len(matched_products), query=query)
         text += f"\nShowing {len(products_page)} on this page"
 
-        # Use safe_update_message to handle media/text messages
-        await safe_update_message(update, context, text, reply_markup=keyboard)
+        # Replace the previous navigation screen.
+        await show_navigation_text(update, context, text, reply_markup=keyboard, parse_mode="Markdown")
 
     except Exception as e:
         await handle_handler_error(update, user_id, e, "Error showing search results", logger)
