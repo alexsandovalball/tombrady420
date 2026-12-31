@@ -3,6 +3,7 @@ Pagination utilities for catalog display.
 """
 from typing import List, Dict, Any, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from utils.categories import get_catalog_ui_text
 
 
 def product_page_callback(product_id, return_callback, render_token=None):
@@ -78,6 +79,7 @@ def create_pagination_keyboard(
     back_callback_data: str = None,
     product_render_token: str = None,
     product_return_callback: str = None,
+    user_lang: str = "en",
 ) -> InlineKeyboardMarkup:
     """
     Create pagination keyboard with product buttons and navigation.
@@ -119,10 +121,10 @@ def create_pagination_keyboard(
                 prev_data = f"page|{callback_prefix}|{query}|{page - 1}"
             else:
                 prev_data = f"page|{callback_prefix}|{page - 1}"
-            nav_buttons.append(InlineKeyboardButton("← Previous", callback_data=prev_data))
+            nav_buttons.append(InlineKeyboardButton(get_catalog_ui_text("button_previous_page", user_lang), callback_data=prev_data))
         
         # Page indicator
-        nav_buttons.append(InlineKeyboardButton(f"Page {page}/{total_pages}", callback_data="noop"))
+        nav_buttons.append(InlineKeyboardButton(get_catalog_ui_text("page_indicator", user_lang, page=page, total_pages=total_pages), callback_data="noop"))
         
         # Next button
         if page < total_pages:
@@ -130,7 +132,7 @@ def create_pagination_keyboard(
                 next_data = f"page|{callback_prefix}|{query}|{page + 1}"
             else:
                 next_data = f"page|{callback_prefix}|{page + 1}"
-            nav_buttons.append(InlineKeyboardButton("Next →", callback_data=next_data))
+            nav_buttons.append(InlineKeyboardButton(get_catalog_ui_text("button_next_page", user_lang), callback_data=next_data))
         
         keyboard.append(nav_buttons)
 

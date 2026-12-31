@@ -137,11 +137,12 @@ async def show_search_results(
             product_return_callback=f"page|searchref|{reference}|{page}",
             back_button_text=await get_translated_string_async("button_back_to_categories", user_lang),
             back_callback_data="categories",
+            user_lang=user_lang,
         )
 
         # Use translated search results text
         text = await get_translated_string_async("search_results", user_lang, count=len(matched_products), query=query)
-        text += f"\nShowing {len(products_page)} on this page"
+        text += "\n" + await get_translated_string_async("search_showing", user_lang, count=len(products_page))
 
         # Replace the previous navigation screen.
         await show_navigation_text(update, context, text, reply_markup=keyboard, parse_mode="Markdown", view={

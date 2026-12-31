@@ -77,6 +77,8 @@ def get_strings():
         "no_results": "No products found matching \"{query}\".",
         "search_prompt": "💬 Type what you're looking for to search the catalog!",
         "search_min_chars": "🔍 Please enter at least 2 characters to search.",
+        "search_showing": "Showing {count} on this page",
+        "translation_incomplete": "Some text may remain in its original language.",
         "catalog_empty": "📭 The catalog is empty. No products available yet.",
         "no_products_found": "❌ No products found for '{query}'. Try different keywords.",
         
@@ -164,3 +166,41 @@ def get_string(key: str, **kwargs) -> str:
         except KeyError:
             return string
     return string
+
+
+# Finite interface text must not depend on a network translation service.
+# Order of values: German, Dutch, Italian, Spanish, French.
+_LOCAL_LANGS = ("de", "nl", "it", "es", "fr")
+_LOCAL_UI = {
+    "welcome_with_contact": (
+        "👋 Willkommen, {name}!\n\nIch bin dein Medienkatalog-Bot. Durchsuche den Katalog mit /menu oder gib einen Suchbegriff ein.\n\n💬 Bestellung per DM: {contact}",
+        "👋 Welkom, {name}!\n\nIk ben je mediacatalogusbot. Blader door de catalogus met /menu of voer een zoekterm in.\n\n💬 Bestellen via DM: {contact}",
+        "👋 Benvenuto, {name}!\n\nSono il tuo bot del catalogo multimediale. Sfoglia con /menu o inserisci un termine di ricerca.\n\n💬 Ordini via DM: {contact}",
+        "👋 ¡Bienvenido, {name}!\n\nSoy tu bot del catálogo multimedia. Explora con /menu o escribe un término de búsqueda.\n\n💬 Pedidos por DM: {contact}",
+        "👋 Bienvenue, {name} !\n\nJe suis ton bot de catalogue multimédia. Parcours le catalogue avec /menu ou saisis un terme de recherche.\n\n💬 Commandes par DM : {contact}",
+    ),
+    "notifications_enabled": ("🔔 Benachrichtigungen aktiviert. Mit /unsubscribe kannst du sie deaktivieren.", "🔔 Meldingen ingeschakeld. Gebruik /unsubscribe om ze uit te schakelen.", "🔔 Notifiche attivate. Usa /unsubscribe per disattivarle.", "🔔 Notificaciones activadas. Usa /unsubscribe para desactivarlas.", "🔔 Notifications activées. Utilise /unsubscribe pour les désactiver."),
+    "notifications_disabled": ("🔕 Benachrichtigungen deaktiviert. Mit /subscribe kannst du sie wieder aktivieren.", "🔕 Meldingen uitgeschakeld. Gebruik /subscribe om ze weer in te schakelen.", "🔕 Notifiche disattivate. Usa /subscribe per riattivarle.", "🔕 Notificaciones desactivadas. Usa /subscribe para reactivarlas.", "🔕 Notifications désactivées. Utilise /subscribe pour les réactiver."),
+    "language_settings": ("🌐 Spracheinstellungen\n\nWähle deine Sprache:", "🌐 Taalinstellingen\n\nKies je taal:", "🌐 Impostazioni lingua\n\nScegli la tua lingua:", "🌐 Configuración de idioma\n\nElige tu idioma:", "🌐 Paramètres de langue\n\nChoisis ta langue :"),
+    "change_language": ("🌐 Sprache ändern", "🌐 Taal wijzigen", "🌐 Cambia lingua", "🌐 Cambiar idioma", "🌐 Changer de langue"),
+    "current_language": ("Aktuelle Sprache: {language}", "Huidige taal: {language}", "Lingua attuale: {language}", "Idioma actual: {language}", "Langue actuelle : {language}"),
+    "language_changed": ("✅ Sprache geändert: {language}", "✅ Taal gewijzigd naar {language}", "✅ Lingua impostata su {language}", "✅ Idioma cambiado a {language}", "✅ Langue changée : {language}"),
+    "open_shop": ("🛍️ Shop öffnen", "🛍️ Winkel openen", "🛍️ Apri negozio", "🛍️ Abrir tienda", "🛍️ Ouvrir la boutique"),
+    "browse_in_bot": ("📋 Im Bot stöbern", "📋 Bladeren in de bot", "📋 Sfoglia nel bot", "📋 Explorar en el bot", "📋 Parcourir dans le bot"),
+    "resubscribe_notifications": ("🔔 Benachrichtigungen abonnieren", "🔔 Meldingen opnieuw inschakelen", "🔔 Riattiva notifiche", "🔔 Reactivar notificaciones", "🔔 Réactiver les notifications"),
+    "search_results": ("🔍 Suchergebnisse\n\n{count} Treffer für „{query}“:", "🔍 Zoekresultaten\n\n{count} resultaten voor ‘{query}’:", "🔍 Risultati di ricerca\n\n{count} risultati per «{query}»:", "🔍 Resultados de búsqueda\n\n{count} resultados para «{query}»:", "🔍 Résultats de recherche\n\n{count} résultats pour « {query} » :"),
+    "search_showing": ("{count} auf dieser Seite", "{count} op deze pagina", "{count} in questa pagina", "{count} en esta página", "{count} sur cette page"),
+    "search_min_chars": ("🔍 Gib mindestens 2 Zeichen ein.", "🔍 Voer minstens 2 tekens in.", "🔍 Inserisci almeno 2 caratteri.", "🔍 Introduce al menos 2 caracteres.", "🔍 Saisis au moins 2 caractères."),
+    "catalog_empty": ("📭 Der Katalog ist leer.", "📭 De catalogus is leeg.", "📭 Il catalogo è vuoto.", "📭 El catálogo está vacío.", "📭 Le catalogue est vide."),
+    "no_products_found": ("❌ Keine Treffer für „{query}“. Versuche andere Suchbegriffe.", "❌ Geen resultaten voor ‘{query}’. Probeer andere zoekwoorden.", "❌ Nessun risultato per «{query}». Prova altri termini.", "❌ Sin resultados para «{query}». Prueba otros términos.", "❌ Aucun résultat pour « {query} ». Essaie d’autres termes."),
+    "translation_incomplete": ("Ein Teil des Textes kann in der Originalsprache bleiben.", "Een deel van de tekst kan in de oorspronkelijke taal blijven.", "Parte del testo potrebbe rimanere nella lingua originale.", "Parte del texto puede permanecer en el idioma original.", "Une partie du texte peut rester dans la langue d’origine."),
+    "deeplink_product_not_found": ("❌ Eintrag nicht gefunden. Er wurde möglicherweise entfernt.", "❌ Item niet gevonden. Mogelijk is het verwijderd.", "❌ Articolo non trovato. Potrebbe essere stato rimosso.", "❌ Elemento no encontrado. Puede haber sido eliminado.", "❌ Élément introuvable. Il a peut-être été supprimé."),
+    "user_commands_info": ("📋 Befehle:\n• /menu – Katalog\n• /language – Sprache ändern\n• /subscribe – Benachrichtigungen aktivieren\n• /unsubscribe – Benachrichtigungen deaktivieren", "📋 Opdrachten:\n• /menu – Catalogus\n• /language – Taal wijzigen\n• /subscribe – Meldingen inschakelen\n• /unsubscribe – Meldingen uitschakelen", "📋 Comandi:\n• /menu – Catalogo\n• /language – Cambia lingua\n• /subscribe – Attiva notifiche\n• /unsubscribe – Disattiva notifiche", "📋 Comandos:\n• /menu – Catálogo\n• /language – Cambiar idioma\n• /subscribe – Activar notificaciones\n• /unsubscribe – Desactivar notificaciones", "📋 Commandes :\n• /menu – Catalogue\n• /language – Changer de langue\n• /subscribe – Activer les notifications\n• /unsubscribe – Désactiver les notifications"),
+}
+
+
+def get_local_string(key, lang):
+    values = _LOCAL_UI.get(key)
+    if values is None or lang not in _LOCAL_LANGS:
+        return None
+    return values[_LOCAL_LANGS.index(lang)]

@@ -3,15 +3,17 @@ Product view handler.
 """
 import asyncio
 import logging
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, InputMediaAnimation, InputMediaDocument
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, InputMediaAnimation, InputMediaDocument, InputMediaAudio
 from telegram.ext import ContextTypes
+from telegram.error import BadRequest, TelegramError
 from database import Database
 from utils.helpers import send_media_message, is_admin, get_user_lang_async
 from utils.navigation_screen import NavigationScreen
 from utils.media_resolver import MediaResolver, collect_product_media
 from utils.pagination import product_return_route, product_media_callback, product_media_index
 from utils.categories import canonicalize_subcategory, format_category_info, get_catalog_ui_text
-from translations.translator import translate_text_async
+from translations.translator import translation_service
+from translations.strings import get_local_string
 
 logger = logging.getLogger(__name__)
 db = Database()
@@ -116,10 +118,6 @@ def _build_admin_action_buttons(
 
 def _build_navigation_buttons(back_callback: str, back_label: str) -> list[list[InlineKeyboardButton]]:
     return [[InlineKeyboardButton(back_label, callback_data=back_callback)]]
-
-
-def _is_multi_video_album(media_list: list[tuple[str, str]]) -> bool:
-    return sum(1 for _file_id, file_type in media_list if file_type == "video") > 1
 
 
 def _has_duplicate_file_ids(media_list: list[tuple[str, str]]) -> bool:
@@ -242,27 +240,23 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
         # Get caption and translate it
         original_caption = product.get("caption") or "No description"
         caption = original_caption
+        translation_complete = True
         
         # Translate caption if user language is not English
         if user_lang and user_lang not in ["en", "en-US"]:
             try:
-                translated_caption = await translate_text_async(original_caption, user_lang)
-                if len(translated_caption) <= 1024 or len(original_caption) > 1024:
-                    caption = translated_caption
-                else:
-                    logger.info(
-                        "Translated caption exceeds Telegram limit; using complete original "
-                        "product_id=%s language=%s translated_length=%s original_length=%s",
-                        product_id,
-                        user_lang,
-                        len(translated_caption),
-                        len(original_caption),
-                    )
+                caption, translation_complete = await translation_service.translate_caption_with_status(original_caption, user_lang)
+                logger.info("Bot caption translation product_id=%s language=%s complete=%s", product_id, user_lang, translation_complete)
             except Exception as e:
                 logger.error(f"Error translating caption: {e}")
+                translation_complete = False
                 # Keep original caption if translation fails
         
         category_info = format_category_info(product.get("category"), product.get("subcategory"), user_lang)
+        if not translation_complete:
+            note = get_local_string("translation_incomplete", user_lang)
+            if note:
+                category_info += "\n" + note
         
         # Collect all media information using the shared parser so historical
         # products and newer media-group products resolve the same way.
@@ -294,21 +288,14 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
         product_bot = (product.get("bot_username") or "").lower()
         current_bot = (context.bot.username or "").lower()
         resolver = MediaResolver(context.bot, db)
-        force_media_refresh = _is_multi_video_album(media_list) and bool(product_bot and current_bot and product_bot != current_bot)
-        if screen.state is not None:
-            # Only resolve the selected file, not an entire album. Each arrow
-            # updates the same message and keeps the original listing route.
+        force_media_refresh = False  # Refresh only if resolved file IDs actually collide.
+        if screen.state is not None and total_media == 1:
+            # Single media can use the same editable message; albums are
+            # delivered together and retired as one tracked screen.
             index = max(0, min(media_index, total_media - 1))
             screen.view["media_index"] = index
             stock_status = str(product.get("stock_status") or "active").lower()
-            carousel = []
-            if total_media > 1:
-                carousel.append([
-                    InlineKeyboardButton("‹", callback_data=product_media_callback(product_id, back_callback, (index - 1) % total_media)),
-                    InlineKeyboardButton(f"{index + 1}/{total_media}", callback_data="noop"),
-                    InlineKeyboardButton("›", callback_data=product_media_callback(product_id, back_callback, (index + 1) % total_media)),
-                ])
-            buttons = carousel + navigation_buttons + _build_admin_action_buttons(product_id, user_id, stock_status)
+            buttons = navigation_buttons + _build_admin_action_buttons(product_id, user_id, stock_status)
             result = await resolver.resolve_media_for_bot(product, current_bot, index)
             if result.success and result.file_id:
                 # The caption and existing navigation controls share the media message.
@@ -352,6 +339,7 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
                 "Duplicate resolved media file_ids detected; forcing media refresh before album send",
                 extra={"product_id": product_id, "media_count": len(media_list)},
             )
+            force_media_refresh = True
             resolution_results = await asyncio.gather(*[
                 resolver.resolve_media_for_bot(product, current_bot, idx, force_rehydrate=True)
                 for idx, _media in enumerate(media_list)
@@ -372,7 +360,7 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
                 },
             )
             if not resolved_media_list:
-                await screen.send_text(
+                await screen.render_text(
                     _build_media_unavailable_text(product, caption),
                     parse_mode=None,
                     reply_markup=_build_media_fallback_keyboard(
@@ -417,124 +405,90 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
         
         keyboard = InlineKeyboardMarkup(keyboard_buttons)
         
-        async def send_media_items_individually(reason: str) -> None:
-            logger.info(
-                f"show_product_media: product_id={product_id}, "
-                f"sending {len(media_list)} media item(s) individually reason={reason}"
-            )
-            for idx, (file_id, file_type) in enumerate(media_list):
-                item_caption = full_caption if idx == 0 else None
-                try:
-                    screen.record(await send_media_message(
-                        context,
-                        update.effective_chat.id,
-                        file_id,
-                        file_type,
-                        caption=item_caption,
-                        reply_markup=None
-                    ))
-                except Exception as send_error:
-                    logger.error(f"Failed to send media {idx + 1}/{total_media}: {send_error}", exc_info=True)
+        # Telegram supports albums of 2–10 photos/videos, or homogeneous
+        # documents/audio. Other types must be sent separately in the same
+        # interaction. Never resend an already accepted album on a later error.
+        media_classes = {
+            "photo": InputMediaPhoto, "video": InputMediaVideo,
+            "document": InputMediaDocument, "audio": InputMediaAudio,
+        }
 
-        # Send all media at once.
-        if len(media_list) == 1:
-            # Single media - send with caption
-            file_id, file_type = media_list[0]
-            screen.record(await send_media_message(
-                context,
-                update.effective_chat.id,
-                file_id,
-                file_type,
-                caption=full_caption,
-                reply_markup=None
-            ))
-        else:
-            # Multiple media - send as media group
+        def group_kind(file_type):
+            return "visual" if file_type in ("photo", "video") else file_type if file_type in ("document", "audio") else None
+
+        batches = []
+        for item in media_list:
+            kind = group_kind(item[1])
+            if kind and batches and batches[-1][0] == kind and len(batches[-1][1]) < 10:
+                batches[-1][1].append(item)
+            else:
+                batches.append((kind, [item]))
+
+        delivered = 0
+        caption_used = False
+
+        async def send_one(file_id, file_type):
+            nonlocal delivered, caption_used
+            method = getattr(context.bot, "send_" + file_type, None) if file_type in (
+                "photo", "video", "document", "audio", "animation", "voice", "video_note"
+            ) else None
+            if method is None:
+                return
+            params = {file_type: file_id}
+            if not caption_used and file_type != "video_note":
+                params.update(caption=full_caption, parse_mode=None)
             try:
-                media_group = []
-                unsupported_media = []  # Track media that can't be in groups
-                caption_used = False  # Track if caption has been added to any media
-                
-                # Helper to get caption (only for first media item)
-                def get_caption():
-                    nonlocal caption_used
-                    if not caption_used:
-                        caption_used = True
-                        return full_caption
-                    return None
-                
-                for idx, (file_id, file_type) in enumerate(media_list):
-                    if file_type == "photo":
-                        media_group.append(InputMediaPhoto(media=file_id, caption=get_caption(), parse_mode=None))
-                    elif file_type == "video":
-                        media_group.append(InputMediaVideo(media=file_id, caption=get_caption(), parse_mode=None))
-                    elif file_type == "animation":
-                        media_group.append(InputMediaAnimation(media=file_id, caption=get_caption(), parse_mode=None))
-                    elif file_type == "document":
-                        # Documents can be in media groups (unlike audio/voice/video_note)
-                        media_group.append(InputMediaDocument(media=file_id, caption=get_caption(), parse_mode=None))
-                    elif file_type in ["audio", "voice", "video_note"]:
-                        # These types cannot be in media groups - send separately
-                        # Caption will be added to first media item encountered
-                        unsupported_media.append((file_id, file_type, get_caption()))
-                    else:
-                        # Unknown type - log and skip
-                        logger.warning(f"Unknown media type '{file_type}' for product {product_id}, skipping")
-                
-                # Send media group if we have any supported media
-                if media_group:
-                    logger.info(
-                        f"show_product_media: product_id={product_id}, "
-                        f"sending media_group with {len(media_group)} items"
-                    )
-                    sent = await context.bot.send_media_group(
-                        chat_id=update.effective_chat.id,
-                        media=media_group
-                    )
-                    screen.record(sent)
-                    sent_count = len(sent or [])
-                    logger.info(
-                        f"show_product_media: product_id={product_id}, "
-                        f"media_group_sent requested={len(media_group)} returned={sent_count}"
-                    )
-                    if sent_count == 0:
-                        raise RuntimeError(
-                            f"send_media_group returned {sent_count}/{len(media_group)} messages"
-                        )
-                    if sent_count < len(media_group):
-                        logger.warning(
-                            "send_media_group delivered only %s/%s items; sending missing media individually",
-                            sent_count,
-                            len(media_group),
-                        )
-                        # Keep the product presentation coherent. If Telegram only
-                        # accepts part of the album, do not dribble the remainder
-                        # out as separate messages, because that breaks the album
-                        # experience users expect. We log the short send and stop
-                        # here so the delivered album stays visually grouped.
-                        #
-                        # The full individual fallback is still available if the
-                        # album send raises and we never get a usable group at all.
-                
-                # Send unsupported media types individually
-                for file_id, file_type, item_caption in unsupported_media:
-                    screen.record(await send_media_message(
-                        context,
-                        update.effective_chat.id,
-                        file_id,
-                        file_type,
-                        caption=item_caption,
-                        reply_markup=None
-                    ))
-                    
-            except Exception as e:
-                logger.exception(f"Error sending media group: {e}")
-                logger.info(
-                    f"show_product_media: product_id={product_id}, "
-                    f"using album fallback (individual send) for {len(media_list)} items"
+                result = await method(chat_id=update.effective_chat.id, **params)
+            except TelegramError as exc:
+                logger.warning("Product media item failed product_id=%s type=%s", product_id, type(exc).__name__)
+                return
+            if result:
+                screen.record(result)
+                delivered += 1
+                if file_type != "video_note":
+                    caption_used = True
+
+        for kind, batch in batches:
+            if kind is None or len(batch) == 1:
+                for file_id, file_type in batch:
+                    await send_one(file_id, file_type)
+                continue
+            group = [
+                media_classes[file_type](
+                    media=file_id, caption=full_caption if not caption_used and index == 0 else None,
+                    parse_mode=None,
                 )
-                await send_media_items_individually("album_exception")
-        
+                for index, (file_id, file_type) in enumerate(batch)
+            ]
+            try:
+                sent = await context.bot.send_media_group(chat_id=update.effective_chat.id, media=group)
+            except BadRequest as exc:
+                # A definitive Telegram rejection did not publish an album.
+                # Fall back only for this rejected batch, never earlier groups.
+                logger.warning("Product album rejected product_id=%s type=%s", product_id, type(exc).__name__)
+                for file_id, file_type in batch:
+                    await send_one(file_id, file_type)
+                continue
+            except TelegramError as exc:
+                # Timeout/transport failures can have delivered messages. Do
+                # not blindly duplicate the entire batch.
+                logger.warning("Product album uncertain product_id=%s type=%s", product_id, type(exc).__name__)
+                continue
+            screen.record(sent)
+            count = len(sent or ())
+            delivered += count
+            if count:
+                caption_used = True
+            logger.info("show_product_media: product_id=%s, media_group_sent requested=%s returned=%s",
+                        product_id, len(batch), count)
+
+        if not delivered:
+            await screen.render_text(
+                _build_media_unavailable_text(product, caption),
+                reply_markup=_build_media_fallback_keyboard(product_id, current_bot, navigation_buttons, user_id, stock_status),
+            )
+            return
+
         # Get order contact
         order_contact = await db.get_order_contact()
 
@@ -542,7 +496,11 @@ async def _show_product_media(update, context, product_id, screen, media_index=N
         if stock_status == "out_of_stock":
             dm_message = f"Sold out for now. Ask about restock.\n\n{dm_message}"
         
-        # Send DM message with keyboard separately
+        if delivered < total_media:
+            dm_message = f"⚠️ {delivered}/{total_media} media files available.\n\n{dm_message}"
+        logger.info("Product album delivery product_id=%s requested=%s returned=%s", product_id, total_media, delivered)
+        # Telegram albums cannot include inline keyboards. A single control
+        # message follows the album and is retired along with it on Back.
         await screen.send_text(
             dm_message,
             parse_mode=None,

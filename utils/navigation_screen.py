@@ -19,6 +19,7 @@ _MEDIA_TYPES = {
     "audio": InputMediaAudio,
 }
 _REPLACE = object()
+_REJECTED = object()
 
 
 
@@ -128,7 +129,7 @@ class NavigationScreen:
         return result
 
     async def send_text(self, text, *, reply_markup=None, parse_mode=None):
-        self.kind = "text"
+        self.kind = "album" if self.sent else "text"
         result = await safe_send_message(
             self.bot, chat_id=self.chat_id, text=text,
             reply_markup=reply_markup, parse_mode=parse_mode,
@@ -136,8 +137,11 @@ class NavigationScreen:
         return await self.finish(result)
 
     def anchor(self):
-        if self.state is not None and len(self.state["ids"]) == 1:
-            return self.state["ids"][0]
+        if self.state is not None and self.state["ids"]:
+            if self.state.get("kind") == "album":
+                return self.state["ids"][-1]  # The control message after the album.
+            if len(self.state["ids"]) == 1:
+                return self.state["ids"][0]
         return None
 
     async def _edit(self, method, message_id, **kwargs):
@@ -153,7 +157,16 @@ class NavigationScreen:
                 "message cannot be edited", "message_id_invalid",
             )):
                 return _REPLACE
-            logger.warning("Navigation edit rejected: %s", type(exc).__name__)
+            reason = (
+                "formatting" if "parse entities" in error or "end of the entity" in error else
+                "media" if any(word in error for word in ("media", "photo", "file", "image")) else
+                "text_limit" if "too long" in error else
+                "unsupported_transition" if "no text" in error or "can't edit" in error else
+                "other"
+            )
+            logger.warning("Navigation edit rejected method=%s reason=%s",
+                           getattr(method, "__name__", "edit"), reason)
+            return _REJECTED
         except TelegramError as exc:
             logger.warning("Navigation edit deferred: %s", type(exc).__name__)
         return None
@@ -166,15 +179,15 @@ class NavigationScreen:
         """Reuse the anchor for commands and callbacks, including media-to-menu transitions."""
         message_id = self.anchor()
         kind = self.state.get("kind") if self.state is not None else None
-        if not message_id or kind not in ("text", "media", "panel"):
+        if not message_id or kind not in ("text", "media", "panel", "album"):
             return await self.send_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
         # Telegram cannot remove media from a message using editMessageText.
         # Replace the product media with a neutral menu icon, never leave the
         # previous product image beneath another page's controls.
-        if kind != "text" and len(text.encode("utf-16-le")) // 2 > 1024:
+        if kind not in ("text", "album") and len(text.encode("utf-16-le")) // 2 > 1024:
             return await self.send_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
         for mode in (parse_mode, None) if parse_mode else (None,):
-            if kind == "text":
+            if kind in ("text", "album"):
                 self.kind = "text"
                 result = await self._edit(self.bot.edit_message_text, message_id,
                                           text=text, parse_mode=mode, reply_markup=reply_markup)
@@ -188,9 +201,15 @@ class NavigationScreen:
                                           media=self._panel(text, mode), reply_markup=reply_markup)
             if result is _REPLACE:
                 return await self.send_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            if result is _REJECTED:
+                continue
             if result:
                 return await self.finish(result, edited_id=message_id)
-        return None
+            # An ambiguous network failure must not create another message.
+            return None
+        # Telegram definitely rejected the edits. Publish one replacement
+        # before retiring the old screen so Back never silently stalls.
+        return await self.send_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
 
     async def render_media(self, file_id, file_type, caption, reply_markup):
         """One file and its controls in one message; never send an album for private navigation."""
@@ -205,6 +224,8 @@ class NavigationScreen:
                 reply_markup=reply_markup,
             )
             if result is not _REPLACE:
+                if result is _REJECTED:
+                    return None
                 if result:
                     self.kind = "media"
                     return await self.finish(result, edited_id=message_id)
@@ -238,3 +259,5 @@ async def preserve_navigation_message(update, context):
     async with NavigationScreen(update, context) as screen:
         if screen.state is not None and message_id in screen.state["ids"]:
             screen.state["ids"] = tuple(mid for mid in screen.state["ids"] if mid != message_id)
+            if screen.state.get("kind") == "album":
+                screen.state["kind"] = "legacy"
